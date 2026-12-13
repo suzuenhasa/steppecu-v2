@@ -2,6 +2,7 @@
 #include "cpu_oracle.hpp"
 #include "fstats_gpu.cuh"
 #include "geno_io.hpp"
+#include "fastq_caller.hpp"
 #include "qpadm_solver.cuh"
 #include "relatives_gpu.cuh"
 #include "pca_gpu.cuh"
@@ -47,6 +48,7 @@ static void print_usage() {
         "  pbs        Sliding-window Population Branch Statistic (selection scan: LCT, SLC24A5...)\n"
         "  roh        Register-packed FP32 HMM Runs of Homozygosity (inbreeding/bottlenecks)\n"
         "  ibd        Register-packed 1-thread/pair FP32 3-state IBD segment detector\n"
+        "  call-fastq Alignment-free 31-mer diploid SNP caller from raw 30x WGS FASTQ -> .vcf.gz\n"
         "  selftest   Verify GPU kernels & null-space qpAdm against pure-CPU FP64 oracle\n\n"
         "Common Options:\n"
         "  --geno <prefix>         Dataset prefix (.geno/.snp/.ind or .bed/.bim/.fam)\n"
@@ -1140,6 +1142,25 @@ static int cmd_ibd(const CliArgs& a) {
     return 0;
 }
 
+static int cmd_call_fastq(const CliArgs& a) {
+    Timer t;
+    auto ds = open_dataset(a.get("geno"));
+    std::string ref = a.get("ref");
+    auto fqs = split_csv(a.get("fastq"));
+    std::string out_vcf = a.get("out");
+    std::string sample = a.get("sample", "WGS");
+    if (ref.empty() || fqs.empty() || out_vcf.empty()) {
+        throw std::runtime_error("call-fastq requires --geno <prefix> --ref <hg19.fa.gz> --fastq r1.fq.gz[,r2.fq.gz] --out <out.vcf.gz>");
+    }
+    auto st = call_snps_from_fastq(ds, ref, fqs, sample, out_vcf,
+                                   a.get_i("min-dp", 6), a.get_i("max-dp", 90),
+                                   a.get_i("min-gq", 20), a.get_i("threads", 8));
+    std::printf("Called %d / %d SNPs (homA1=%d, het=%d, homA2=%d, median_dp=%.1fx) from %.2fM reads in %.1f s -> %s\n",
+                st.snps_called, st.snps_indexed, st.snps_hom_a1, st.snps_het, st.snps_hom_a2,
+                st.median_depth, st.reads_processed / 1e6, t.ms() * 1e-3, out_vcf.c_str());
+    return 0;
+}
+
 // Independent CPU Oracle vs GPU Self-Test (f2, f3, f4, D-stat, F4 tensor, GPU batched vs Host qpAdm!)
 static int cmd_selftest(const CliArgs& a) {
     auto ds = open_dataset(a.get("geno"));
@@ -1265,8 +1286,9 @@ int main(int argc, char** argv) {
         if (args.cmd == "fst")       return cmd_fst(args);
         if (args.cmd == "pbs")       return cmd_pbs(args);
         if (args.cmd == "roh")       return cmd_roh(args);
-        if (args.cmd == "ibd")       return cmd_ibd(args);
-        if (args.cmd == "selftest")  return cmd_selftest(args);
+        if (args.cmd == "ibd")        return cmd_ibd(args);
+        if (args.cmd == "call-fastq") return cmd_call_fastq(args);
+        if (args.cmd == "selftest")   return cmd_selftest(args);
 
         std::fprintf(stderr, "Unknown command: %s\n", args.cmd.c_str());
         print_usage();
