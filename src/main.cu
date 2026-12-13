@@ -3,6 +3,7 @@
 #include "fstats_gpu.cuh"
 #include "geno_io.hpp"
 #include "fastq_caller.hpp"
+#include "gvcf_ingest.hpp"
 #include "qpadm_solver.cuh"
 #include "relatives_gpu.cuh"
 #include "pca_gpu.cuh"
@@ -49,6 +50,7 @@ static void print_usage() {
         "  roh        Register-packed FP32 HMM Runs of Homozygosity (inbreeding/bottlenecks)\n"
         "  ibd        Register-packed 1-thread/pair FP32 3-state IBD segment detector\n"
         "  call-fastq Alignment-free 31-mer diploid SNP caller from raw 30x WGS FASTQ -> .vcf.gz\n"
+        "  ingest-gvcf Liftover + END= reference-block gVCF ingest (GRCh38/37 WGS -> panel .vcf.gz)\n"
         "  selftest   Verify GPU kernels & null-space qpAdm against pure-CPU FP64 oracle\n\n"
         "Common Options:\n"
         "  --geno <prefix>         Dataset prefix (.geno/.snp/.ind or .bed/.bim/.fam)\n"
@@ -1188,6 +1190,23 @@ static int cmd_call_fastq(const CliArgs& a) {
     return 0;
 }
 
+static int cmd_ingest_gvcf(const CliArgs& a) {
+    Timer t;
+    auto ds = open_dataset(a.get("geno"));
+    std::string gvcf = a.get("gvcf");
+    std::string out_vcf = a.get("out");
+    if (gvcf.empty() || out_vcf.empty()) {
+        throw std::runtime_error("ingest-gvcf requires --geno <prefix> --gvcf <in.g.vcf[.gz]> --out <out.vcf.gz> [--chain <hg19ToHg38.over.chain.gz> --ref <hg38.fa>]");
+    }
+    auto st = ingest_gvcf_to_panel(ds, gvcf, a.get("sample", "WGS"), out_vcf,
+                                   a.get("chain"), a.get("ref"), a.get_i("min-dp", 4));
+    std::printf("Ingested %d / %d panel SNPs (lifted=%d, ref_ok=%d | refblocks=%d, variants=%d | homA1=%d, het=%d, homA2=%d) in %.1f s -> %s\n",
+                st.called_total, st.panel_snps, st.lifted_snps, st.ref_verified_snps,
+                st.called_from_refblock, st.called_from_variant,
+                st.called_hom_a1, st.called_het, st.called_hom_a2, t.ms() * 1e-3, out_vcf.c_str());
+    return 0;
+}
+
 // Independent CPU Oracle vs GPU Self-Test (f2, f3, f4, D-stat, F4 tensor, GPU batched vs Host qpAdm!)
 static int cmd_selftest(const CliArgs& a) {
     auto ds = open_dataset(a.get("geno"));
@@ -1314,8 +1333,9 @@ int main(int argc, char** argv) {
         if (args.cmd == "pbs")       return cmd_pbs(args);
         if (args.cmd == "roh")       return cmd_roh(args);
         if (args.cmd == "ibd")        return cmd_ibd(args);
-        if (args.cmd == "call-fastq") return cmd_call_fastq(args);
-        if (args.cmd == "selftest")   return cmd_selftest(args);
+        if (args.cmd == "call-fastq")  return cmd_call_fastq(args);
+        if (args.cmd == "ingest-gvcf") return cmd_ingest_gvcf(args);
+        if (args.cmd == "selftest")    return cmd_selftest(args);
 
         std::fprintf(stderr, "Unknown command: %s\n", args.cmd.c_str());
         print_usage();
