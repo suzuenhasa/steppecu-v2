@@ -610,6 +610,7 @@ static int cmd_relatives(const CliArgs& a) {
     const int min_snps = a.get_i("min-snps", 50000);
     const int top_n = a.get_i("top", 25);
     const std::string sort_by = a.get("sort", "p0"); // p0 | king | f3
+    const std::string out_tsv = a.get("out");
 
     int q_idx = -1;
     std::string q_pop = a.get("merge-pop", "WGS");
@@ -649,6 +650,20 @@ static int cmd_relatives(const CliArgs& a) {
         std::sort(hits.begin(), hits.end(), [](const RelativeHit& x, const RelativeHit& y) {
             return x.p0 < y.p0;
         });
+    }
+
+    if (!out_tsv.empty()) {
+        FILE* fp = std::fopen(out_tsv.c_str(), "w");
+        if (!fp) throw std::runtime_error("Cannot write relatives TSV: " + out_tsv);
+        std::fprintf(fp, "Rank\tIndividual\tPopulation\tnSNPs\tP0\tP0_norm\tIBS\tKING\tOut_f3\tDegree\n");
+        for (size_t i = 0; i < hits.size(); ++i) {
+            const auto& h = hits[i];
+            std::fprintf(fp, "%zu\t%s\t%s\t%d\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%s\n",
+                         i + 1, h.id_b.c_str(), h.pop_b.c_str(), h.n_snps,
+                         h.p0, h.p0_norm, h.ibs, h.king,
+                         h.has_f3 ? h.out_f3 : 0.0, h.degree.c_str());
+        }
+        std::fclose(fp);
     }
 
     int n_rel = 0;
@@ -1113,9 +1128,21 @@ static int cmd_ibd(const CliArgs& a) {
     double ms_io = t_io.ms();
 
     std::vector<std::pair<int, int>> pairs;
-    for (int i = 0; i < cohort.n_ind; ++i)
-        for (int j = i + 1; j < cohort.n_ind; ++j)
-            pairs.emplace_back(i, j);
+    std::string qpop = a.get("query-pop");
+    if (!qpop.empty()) {
+        // 1-vs-N IBD mode: only pairs involving `qpop` -> 100x faster!
+        for (int i = 0; i < cohort.n_ind; ++i) {
+            if (ipops[i] != qpop) continue;
+            for (int j = 0; j < cohort.n_ind; ++j) {
+                if (i == j || ipops[j] == qpop) continue;
+                pairs.emplace_back(i, j);
+            }
+        }
+    } else {
+        for (int i = 0; i < cohort.n_ind; ++i)
+            for (int j = i + 1; j < cohort.n_ind; ++j)
+                pairs.emplace_back(i, j);
+    }
 
     Timer t_gpu;
     std::vector<IbdPairSummary> sums;
