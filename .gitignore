@@ -1,0 +1,6 @@
+build/
+steppecu
+*.o
+*.tsv
+*.out
+*.log
