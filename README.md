@@ -112,5 +112,3 @@ Scanning **13,141 radiocarbon-dated West Eurasians** across **575,889 autosomal 
 ## Global Ancient Long-Distance Travelers (`pca --project-anno`) on AADR v66
 
 Projecting all **14,396 unique ancient genomes** onto a 78-population Global 12-PC SmartPCA (`lsqproject: YES` in **24.4 s GPU time**) and comparing each skeleton's burial site against its genetic homeland and local contemporaneous neighbors identifies **572 strong long-distance ancient travelers** ($\ge 1{,}400\text{ km}$, $Z_{\text{foreign}} \ge 4$) across Eurasia, Africa, and the Americas.
-
-![Global Ancient Long-Distance Travelers Map](results/aadr_v66_ancient_travelers_map.png)
