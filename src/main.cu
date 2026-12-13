@@ -1281,8 +1281,68 @@ static int cmd_pca(const CliArgs& a) {
     auto ref_cohort = load_cohort(ds, unique_pops(ref_pops), 0.05, a.get_i("ploidy", 0));
 
     PackedCohort proj_cohort;
-    bool has_proj = !proj_pops.empty() || !a.get("merge-vcf").empty() || !a.get("merge-raw").empty();
-    if (has_proj) {
+    std::vector<std::string> proj_ids, proj_pnames;
+    const std::string proj_anno = a.get("project-anno");
+    bool has_proj = !proj_pops.empty() || !proj_anno.empty() || !a.get("merge-vcf").empty() || !a.get("merge-raw").empty();
+    if (!proj_anno.empty()) {
+        const int min_ho = a.get_i("min-ho-snps", 50000);
+        std::unordered_map<std::string, int> id_to_ds;
+        id_to_ds.reserve(static_cast<size_t>(ds.n_ind) * 2);
+        for (int i = 0; i < ds.n_ind; ++i) id_to_ds[ds.inds[i].id] = i;
+
+        std::ifstream af(proj_anno);
+        if (!af) throw std::runtime_error("Cannot open --project-anno file: " + proj_anno);
+        std::string hdr_l;
+        std::getline(af, hdr_l);
+        auto hdr = split_tabs(hdr_l);
+        auto find_col = [&](const std::string& needle, int fb) {
+            for (int i = 0; i < static_cast<int>(hdr.size()); ++i)
+                if (hdr[i].find(needle) != std::string::npos) return i;
+            return fb;
+        };
+        const int c_iid = find_col("Individual ID", 2);
+        const int c_date = find_col("Date mean in BP", 10);
+        const int c_ho = find_col("HO snpset", 27);
+        std::unordered_map<std::string, std::pair<int, int>> best;
+        std::string line;
+        while (std::getline(af, line)) {
+            if (line.empty()) continue;
+            auto cols = split_tabs(line);
+            if (static_cast<int>(cols.size()) <= std::max(c_date, c_ho)) continue;
+            auto it = id_to_ds.find(cols[0]);
+            if (it == id_to_ds.end()) continue;
+            int ds_i = it->second;
+            const std::string& pop = ds.inds[ds_i].pop;
+            if (pop.find("QCremove") != std::string::npos || pop.find("Ignore") != std::string::npos ||
+                pop.find("contam") != std::string::npos || pop.find("Neanderthal") != std::string::npos ||
+                pop.find("Denisova") != std::string::npos) continue;
+            double bp = 0.0;
+            try { bp = std::stod(cols[c_date]); } catch (...) { continue; }
+            if (bp <= 0.0) continue;
+            int ho = 0;
+            try { ho = std::stoi(cols[c_ho]); } catch (...) { ho = 0; }
+            if (ho < min_ho) continue;
+            std::string key = (c_iid < static_cast<int>(cols.size()) && !cols[c_iid].empty() && cols[c_iid] != "..")
+                                  ? cols[c_iid] : cols[0];
+            auto bit = best.find(key);
+            if (bit == best.end() || ho > bit->second.first) best[key] = {ho, ds_i};
+        }
+        std::vector<int> p_idx;
+        p_idx.reserve(best.size());
+        for (const auto& kv : best) p_idx.push_back(kv.second.second);
+        std::sort(p_idx.begin(), p_idx.end());
+        proj_cohort.n_snp = ds.n_snp;
+        proj_cohort.bytes_per_ind = static_cast<size_t>((ds.n_snp + 3) / 4);
+        proj_cohort.n_ind = static_cast<int>(p_idx.size());
+        proj_cohort.n_pop = 1;
+        proj_cohort.pop_names = {"ALL_ANCIENT"};
+        proj_cohort.pop_offsets = {0, proj_cohort.n_ind};
+        load_individuals_packed(ds, p_idx, proj_cohort.packed);
+        for (int idx : p_idx) {
+            proj_ids.push_back(ds.inds[idx].id);
+            proj_pnames.push_back(ds.inds[idx].pop);
+        }
+    } else if (has_proj) {
         std::vector<std::string> pp = proj_pops;
         if (!a.get("merge-vcf").empty() || !a.get("merge-raw").empty()) pp.push_back(a.get("merge-pop", "WGS"));
         proj_cohort = load_cohort(ds, unique_pops(pp), 0.05, a.get_i("ploidy", 0),
@@ -1307,9 +1367,9 @@ static int cmd_pca(const CliArgs& a) {
             }
         }
     };
-    std::vector<std::string> ref_ids, ref_pnames, proj_ids, proj_pnames;
+    std::vector<std::string> ref_ids, ref_pnames;
     collect_meta(ref_cohort, ref_ids, ref_pnames);
-    if (has_proj) collect_meta(proj_cohort, proj_ids, proj_pnames);
+    if (has_proj && proj_anno.empty()) collect_meta(proj_cohort, proj_ids, proj_pnames);
 
     if (!out_tsv.empty()) {
         FILE* fp = std::fopen(out_tsv.c_str(), "w");

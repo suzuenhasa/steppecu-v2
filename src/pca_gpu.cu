@@ -241,33 +241,57 @@ __global__ void pca_lsqproject_kernel(const uint8_t* __restrict__ proj_packed,
     __syncthreads();
 
     const uint8_t* rec = proj_packed + static_cast<size_t>(g) * bpr;
-    double loc_b[kMaxPcaK];
-    for (int k = 0; k < K; ++k) loc_b[k] = 0.0;
+    float loc_b[kMaxPcaK];
+    for (int k = 0; k < K; ++k) loc_b[k] = 0.0f;
+    // Fast thread-local upper-triangle accumulator for K <= 12 (<= 78 floats -> ZERO inner-loop atomics!)
+    constexpr int kFastTri = 78;
+    float loc_A[kFastTri];
+    const bool fast_tri = (lsqproject && K <= 12);
+    const int n_tri = (K * (K + 1)) / 2;
+    if (fast_tri) {
+        for (int idx = 0; idx < n_tri; ++idx) loc_A[idx] = 0.0f;
+    }
     int loc_cnt = 0;
 
-    // Accumulate A and b: threads stride over SNPs
-    // Keep A accumulation low-contention by local thread accumulators for small K <= 12,
-    // or clean shared atomicAdd for arbitrary K <= 32
     for (int s = tid; s < M; s += blockDim.x) {
         const float is_s = inv_scale[s];
         if (is_s == 0.0f) continue;
         const uint8_t code = (rec[static_cast<size_t>(s >> 2)] >> ((3 - (s & 3)) * 2)) & 3u;
         if (code == 3u) continue;
 
-        const double z = static_cast<double>((static_cast<float>(code) - center[s]) * is_s);
+        const float z = (static_cast<float>(code) - center[s]) * is_s;
         const float* ws = W_load + static_cast<size_t>(s) * K;
         ++loc_cnt;
-        for (int a = 0; a < K; ++a) {
-            const double wa = static_cast<double>(ws[a]);
-            loc_b[a] += z * wa;
-            if (lsqproject) {
+        if (fast_tri) {
+            int tri = 0;
+            for (int a = 0; a < K; ++a) {
+                const float wa = ws[a];
+                loc_b[a] += z * wa;
                 for (int b = 0; b <= a; ++b) {
-                    atomicAdd(&sA[a * K + b], wa * static_cast<double>(ws[b]));
+                    loc_A[tri++] += wa * ws[b];
+                }
+            }
+        } else {
+            for (int a = 0; a < K; ++a) {
+                const float wa = ws[a];
+                loc_b[a] += z * wa;
+                if (lsqproject) {
+                    for (int b = 0; b <= a; ++b) {
+                        atomicAdd(&sA[a * K + b], static_cast<double>(wa * ws[b]));
+                    }
                 }
             }
         }
     }
-    for (int a = 0; a < K; ++a) atomicAdd(&sB[a], loc_b[a]);
+    if (fast_tri) {
+        int tri = 0;
+        for (int a = 0; a < K; ++a) {
+            for (int b = 0; b <= a; ++b) {
+                atomicAdd(&sA[a * K + b], static_cast<double>(loc_A[tri++]));
+            }
+        }
+    }
+    for (int a = 0; a < K; ++a) atomicAdd(&sB[a], static_cast<double>(loc_b[a]));
     atomicAdd(&sCnt, loc_cnt);
     __syncthreads();
 

@@ -108,3 +108,9 @@ Scanning all **14,410 unique ancient skeletons** ($\ge 50\text{K}$ HO SNPs) acro
 Scanning **13,141 radiocarbon-dated West Eurasians** across **575,889 autosomal SNPs** in **2.14 s GPU time** (`5.2 s` total) rediscovers the classic Holocene human selection sweeps (`FADS1`, `HLA/MHC`, `SLC45A2`, `SLC22A4/IRF1`, `TLR1/6/10`, `LCT/MCM6`, `TYR`) from scratch and charts their 1,000-year allele-frequency trajectories from 8,000 BCE to the present.
 
 ![10,000-Year Human Natural Selection Trajectories](results/aadr_v66_selection_trajectories.png)
+
+## Global Ancient Long-Distance Travelers (`pca --project-anno`) on AADR v66
+
+Projecting all **14,396 unique ancient genomes** onto a 78-population Global 12-PC SmartPCA (`lsqproject: YES` in **24.4 s GPU time**) and comparing each skeleton's burial site against its genetic homeland and local contemporaneous neighbors identifies **572 strong long-distance ancient travelers** ($\ge 1{,}400\text{ km}$, $Z_{\text{foreign}} \ge 4$) across Eurasia, Africa, and the Americas.
+
+![Global Ancient Long-Distance Travelers Map](results/aadr_v66_ancient_travelers_map.png)
