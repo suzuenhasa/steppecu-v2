@@ -4,3 +4,4 @@ steppecu
 *.tsv
 *.out
 *.log
+results/*.tsv

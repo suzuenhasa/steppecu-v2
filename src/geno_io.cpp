@@ -629,4 +629,70 @@ PackedCohort load_cohort(const DatasetIndex& ds,
     return cohort;
 }
 
+void load_individuals_packed(const DatasetIndex& ds,
+                             const std::vector<int>& ind_indices,
+                             std::vector<uint8_t>& out_packed) {
+    const int N = static_cast<int>(ind_indices.size());
+    const size_t bpr = static_cast<size_t>((ds.n_snp + 3) / 4);
+    out_packed.assign(static_cast<size_t>(N) * bpr, 0xFF);
+    if (N == 0) return;
+
+    int fd = ::open(ds.geno_path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("Cannot open genotype file: " + ds.geno_path);
+    struct stat st {};
+    ::fstat(fd, &st);
+    const size_t fsize = static_cast<size_t>(st.st_size);
+    const uint8_t* mapped = static_cast<const uint8_t*>(
+        ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0));
+    ::close(fd);
+    if (mapped == MAP_FAILED) throw std::runtime_error("mmap failed for " + ds.geno_path);
+
+    if (ds.format == GenoFormat::EigenstratTgeno) {
+        for (int g = 0; g < N; ++g) {
+            const int src_ind = ind_indices[g];
+            const uint8_t* src = mapped + ds.header_bytes +
+                                 static_cast<size_t>(src_ind) * ds.record_bytes;
+            uint8_t* dst = out_packed.data() + static_cast<size_t>(g) * bpr;
+            std::memcpy(dst, src, bpr);
+        }
+    } else if (ds.format == GenoFormat::EigenstratGeno || ds.format == GenoFormat::PlinkBed) {
+        const bool is_plink = (ds.format == GenoFormat::PlinkBed);
+        static constexpr uint8_t kPlinkMap[4] = {2u, 3u, 1u, 0u};
+        std::vector<size_t> src_byte(N);
+        std::vector<int> src_shift(N);
+        for (int g = 0; g < N; ++g) {
+            int id = ind_indices[g];
+            src_byte[g] = static_cast<size_t>(id >> 2);
+            src_shift[g] = is_plink ? ((id & 3) * 2) : ((3 - (id & 3)) * 2);
+        }
+        const int n_snp_bytes = static_cast<int>(bpr);
+        for (int sb = 0; sb < n_snp_bytes; ++sb) {
+            const int s0 = sb * 4;
+            const int rem = std::min(4, ds.n_snp - s0);
+            const uint8_t* rows[4];
+            for (int k = 0; k < rem; ++k) {
+                rows[k] = mapped + ds.header_bytes +
+                          static_cast<size_t>(s0 + k) * ds.record_bytes;
+            }
+            for (int g = 0; g < N; ++g) {
+                uint8_t out_byte = 0xFF;
+                const size_t ib = src_byte[g];
+                const int ish = src_shift[g];
+                for (int k = 0; k < rem; ++k) {
+                    uint8_t raw = (rows[k][ib] >> ish) & 3u;
+                    uint8_t code = is_plink ? kPlinkMap[raw] : raw;
+                    int osh = (3 - k) * 2;
+                    out_byte = static_cast<uint8_t>((out_byte & ~(3u << osh)) | (code << osh));
+                }
+                out_packed[static_cast<size_t>(g) * bpr + sb] = out_byte;
+            }
+        }
+    } else {
+        ::munmap(const_cast<uint8_t*>(mapped), fsize);
+        throw std::runtime_error("load_individuals_packed: unsupported genotype format");
+    }
+
+    ::munmap(const_cast<uint8_t*>(mapped), fsize);
+}
+
 } // namespace steppe

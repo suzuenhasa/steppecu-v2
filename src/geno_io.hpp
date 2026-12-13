@@ -93,6 +93,12 @@ PackedCohort load_cohort(const DatasetIndex& ds,
                          const std::string& merge_pop_name = "",
                          bool merge_pseudohaploid = false);
 
+// Load specific dataset individual indices (in exact requested order) into canonical
+// individual-major 2-bit packed bytes [ind_indices.size() * bytes_per_ind].
+void load_individuals_packed(const DatasetIndex& ds,
+                             const std::vector<int>& ind_indices,
+                             std::vector<uint8_t>& out_packed);
+
 // Parse chromosome string ("1".."22", "chr1", "X", "Y", "MT") -> int (1..25, 0=unknown)
 int parse_chrom(const char* s);
 

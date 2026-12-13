@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -41,6 +42,7 @@ static void print_usage() {
         "  rotate     GPU-batched rotating/combinatorial K-way qpAdm sweep (thousands/sec!)\n"
         "  relatives  Scan 1 individual or WGS (--merge-vcf) vs ALL 27,594 AADR individuals\n"
         "  kinship    All-pairs KING-robust + READv2 relatedness within selected populations\n"
+        "  ancient-kin Database-wide date-windowed ancient kinship & cross-site migrant hunter\n"
         "  pca        Coalesced 2-bit FP32 SmartPCA + exact lsqproject ancient/WGS projection\n"
         "  dates      Turbo FP32 cuFFT DATES admixture dating (generations + chrom jackknife)\n"
         "  admixture  Turbo fused 2-bit FP32 SQUAREM ADMIXTURE ancestry clustering\n"
@@ -747,6 +749,257 @@ static int cmd_kinship(const CliArgs& a) {
     return 0;
 }
 
+static std::vector<std::string> split_tabs(const std::string& line) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (true) {
+        size_t pos = line.find('\t', start);
+        if (pos == std::string::npos) {
+            std::string s = line.substr(start);
+            if (!s.empty() && s.back() == '\r') s.pop_back();
+            out.push_back(std::move(s));
+            break;
+        }
+        out.push_back(line.substr(start, pos - start));
+        start = pos + 1;
+    }
+    return out;
+}
+
+static int cmd_ancient_kin(const CliArgs& a) {
+    Timer t_tot;
+    auto ds = open_dataset(a.get("geno"));
+    const std::string anno_path = a.get("anno");
+    if (anno_path.empty()) throw std::runtime_error("ancient-kin requires --anno <aadr.anno>");
+
+    const int min_ho_snps = a.get_i("min-ho-snps", 50000);
+    const bool dedup_ind = a.get_i("dedup-ind", 1) != 0;
+    const double min_km_print = a.get_d("min-km", 25.0);
+    const int top_n = a.get_i("top", 35);
+    const std::string out_tsv = a.get("out");
+
+    AncientKinConfig cfg;
+    cfg.date_window_yr = a.get_d("date-window", 500.0);
+    cfg.bg_radius_km   = a.get_d("bg-radius-km", 2500.0);
+    cfg.min_snps       = a.get_i("min-snps", 30000);
+    cfg.max_p0_norm    = a.get_d("max-p0-norm", 0.945);
+    cfg.min_z_jack     = a.get_d("min-z", 4.0);
+    cfg.max_cands      = a.get_i("max-cands", 2000000);
+
+    // Map Genetic ID -> dataset index
+    std::unordered_map<std::string, int> id_to_ds;
+    id_to_ds.reserve(static_cast<size_t>(ds.n_ind) * 2);
+    for (int i = 0; i < ds.n_ind; ++i) id_to_ds[ds.inds[i].id] = i;
+
+    std::ifstream af(anno_path);
+    if (!af) throw std::runtime_error("Cannot open AADR .anno file: " + anno_path);
+    std::string header_line;
+    std::getline(af, header_line);
+    auto hdr = split_tabs(header_line);
+
+    auto find_col = [&](const std::string& needle, int fallback) {
+        for (int i = 0; i < static_cast<int>(hdr.size()); ++i) {
+            if (hdr[i].find(needle) != std::string::npos) return i;
+        }
+        return fallback;
+    };
+    const int c_gid   = 0;
+    const int c_iid   = find_col("Individual ID", 2);
+    const int c_skel  = find_col("Skeletal code", 3);
+    const int c_pub   = find_col("Publication abbreviation", 6);
+    const int c_date  = find_col("Date mean in BP", 10);
+    const int c_grp   = find_col("Group ID", 14);
+    const int c_loc   = find_col("Locality", 15);
+    const int c_ctry  = find_col("Political Entity", 16);
+    const int c_lat   = find_col("Latitude", 17);
+    const int c_lon   = find_col("Longitude", 18);
+    const int c_ho    = find_col("HO snpset", 27);
+    const int c_fam   = find_col("Family relations", 31);
+
+    std::unordered_map<std::string, AncientSampleMeta> best_by_key;
+    std::vector<AncientSampleMeta> samples;
+    std::string line;
+    int raw_anc_pass = 0;
+    while (std::getline(af, line)) {
+        if (line.empty()) continue;
+        auto cols = split_tabs(line);
+        if (static_cast<int>(cols.size()) <= std::max(c_date, c_ho)) continue;
+        auto it = id_to_ds.find(cols[c_gid]);
+        if (it == id_to_ds.end()) continue;
+        const int ds_idx = it->second;
+        const std::string& pop = ds.inds[ds_idx].pop;
+        if (pop.find("QCremove") != std::string::npos ||
+            pop.find("Ignore") != std::string::npos ||
+            pop.find("contam") != std::string::npos) {
+            continue;
+        }
+        double bp = 0.0;
+        try { bp = std::stod(cols[c_date]); } catch (...) { continue; }
+        if (bp <= 0.0) continue;
+
+        int ho_snps = 0;
+        try { ho_snps = std::stoi(cols[c_ho]); } catch (...) { ho_snps = 0; }
+        if (ho_snps < min_ho_snps) continue;
+
+        AncientSampleMeta m;
+        m.ds_ind_idx = ds_idx;
+        m.genetic_id = cols[c_gid];
+        m.ind_id     = (c_iid < static_cast<int>(cols.size())) ? cols[c_iid] : m.genetic_id;
+        m.skel_code  = (c_skel < static_cast<int>(cols.size())) ? cols[c_skel] : "";
+        m.pub        = (c_pub < static_cast<int>(cols.size())) ? cols[c_pub] : "";
+        m.pop        = (c_grp < static_cast<int>(cols.size()) && !cols[c_grp].empty()) ? cols[c_grp] : pop;
+        m.locality   = (c_loc < static_cast<int>(cols.size())) ? cols[c_loc] : "";
+        m.country    = (c_ctry < static_cast<int>(cols.size())) ? cols[c_ctry] : "";
+        m.family_note = (c_fam < static_cast<int>(cols.size())) ? cols[c_fam] : "";
+        m.date_bp    = bp;
+        m.ho_snps    = ho_snps;
+        if (c_lat < static_cast<int>(cols.size()) && c_lon < static_cast<int>(cols.size())) {
+            try {
+                m.lat = std::stod(cols[c_lat]);
+                m.lon = std::stod(cols[c_lon]);
+                if (std::isfinite(m.lat) && std::isfinite(m.lon) &&
+                    std::fabs(m.lat) <= 90.0 && std::fabs(m.lon) <= 180.0) {
+                    m.has_coords = true;
+                }
+            } catch (...) {}
+        }
+        ++raw_anc_pass;
+
+        if (dedup_ind) {
+            std::string key = (!m.ind_id.empty() && m.ind_id != ".." && m.ind_id != "n/a")
+                                  ? m.ind_id : m.genetic_id;
+            auto bit = best_by_key.find(key);
+            if (bit == best_by_key.end() || m.ho_snps > bit->second.ho_snps) {
+                best_by_key[key] = std::move(m);
+            }
+        } else {
+            samples.push_back(std::move(m));
+        }
+    }
+    if (dedup_ind) {
+        samples.reserve(best_by_key.size());
+        for (auto& kv : best_by_key) samples.push_back(std::move(kv.second));
+    }
+
+    // Sort by radiocarbon date ascending so date-windowed active tiles form a tight diagonal band!
+    std::sort(samples.begin(), samples.end(), [](const AncientSampleMeta& x, const AncientSampleMeta& y) {
+        if (x.date_bp != y.date_bp) return x.date_bp < y.date_bp;
+        return x.genetic_id < y.genetic_id;
+    });
+
+    AncientKinStats st;
+    auto hits = scan_ancient_kin_gpu(ds, samples, cfg, &st);
+
+    // Count categories
+    int n_dup = 0, n_1st = 0, n_2nd = 0, n_3rd = 0;
+    int n_cross_site = 0, n_cross_country = 0, n_cross_pub = 0;
+    std::vector<int> cross_indices;
+    for (int k = 0; k < static_cast<int>(hits.size()); ++k) {
+        const auto& h = hits[k];
+        const auto& A = samples[h.idx_a];
+        const auto& B = samples[h.idx_b];
+        if (h.degree == "Identical/Twin") ++n_dup;
+        else if (h.degree.rfind("1st-degree", 0) == 0) ++n_1st;
+        else if (h.degree == "2nd-degree") ++n_2nd;
+        else if (h.degree == "3rd-degree") ++n_3rd;
+
+        const bool is_cross_site = (h.dist_km >= min_km_print);
+        const bool is_cross_ctry = (!A.country.empty() && !B.country.empty() &&
+                                    A.country != ".." && B.country != ".." && A.country != B.country);
+        const bool is_cross_pub  = (!A.pub.empty() && !B.pub.empty() &&
+                                    A.pub != ".." && B.pub != ".." && A.pub != B.pub);
+        if (is_cross_site) {
+            ++n_cross_site;
+            cross_indices.push_back(k);
+        }
+        if (is_cross_ctry) ++n_cross_country;
+        if (is_cross_site && is_cross_pub) ++n_cross_pub;
+    }
+
+    auto clean_tsv = [](std::string s) {
+        for (char& c : s) {
+            if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+        }
+        return s;
+    };
+
+    if (!out_tsv.empty()) {
+        FILE* fp = std::fopen(out_tsv.c_str(), "w");
+        if (!fp) throw std::runtime_error("Cannot write ancient-kin TSV: " + out_tsv);
+        std::fprintf(fp,
+            "ID_A\tID_B\tInd_A\tInd_B\tPop_A\tPop_B\tCountry_A\tCountry_B\tLoc_A\tLoc_B\t"
+            "Lat_A\tLon_A\tLat_B\tLon_B\tDateBP_A\tDateBP_B\tDateDiff\tDist_km\t"
+            "Pub_A\tPub_B\tCrossSite\tCrossCountry\tCrossPub\t"
+            "nSNPs\tP0\tP0_bg_A\tP0_bg_B\tP0_norm\tP0_norm_mean\tSE_jack\tZ_jack\tKING\tDegree\t"
+            "FamNote_A\tFamNote_B\n");
+        for (const auto& h : hits) {
+            const auto& A = samples[h.idx_a];
+            const auto& B = samples[h.idx_b];
+            const int cs = (h.dist_km >= min_km_print) ? 1 : 0;
+            const int cc = (!A.country.empty() && !B.country.empty() &&
+                            A.country != ".." && B.country != ".." && A.country != B.country) ? 1 : 0;
+            const int cp = (!A.pub.empty() && !B.pub.empty() &&
+                            A.pub != ".." && B.pub != ".." && A.pub != B.pub) ? 1 : 0;
+            std::fprintf(fp,
+                "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t"
+                "%.4f\t%.4f\t%.4f\t%.4f\t%.1f\t%.1f\t%.1f\t%.2f\t"
+                "%s\t%s\t%d\t%d\t%d\t"
+                "%d\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.2f\t%.5f\t%s\t%s\t%s\n",
+                A.genetic_id.c_str(), B.genetic_id.c_str(),
+                clean_tsv(A.ind_id).c_str(), clean_tsv(B.ind_id).c_str(),
+                clean_tsv(A.pop).c_str(), clean_tsv(B.pop).c_str(),
+                clean_tsv(A.country).c_str(), clean_tsv(B.country).c_str(),
+                clean_tsv(A.locality).c_str(), clean_tsv(B.locality).c_str(),
+                A.lat, A.lon, B.lat, B.lon,
+                A.date_bp, B.date_bp, h.date_diff_yr, h.dist_km,
+                clean_tsv(A.pub).c_str(), clean_tsv(B.pub).c_str(), cs, cc, cp,
+                h.n_snps, h.p0, h.p0_bg_a, h.p0_bg_b, h.p0_norm, h.p0_norm_mean,
+                h.se_jack, h.z_jack, h.king, h.degree.c_str(),
+                clean_tsv(A.family_note).c_str(), clean_tsv(B.family_note).c_str());
+        }
+        std::fclose(fp);
+    }
+
+    const double pair_snps_b = (static_cast<double>(st.pairs_evaluated) * ds.n_snp) /
+                               (std::max(1.0, st.ms_pass2_scan) * 1e6);
+    std::printf("============================================================================================================\n");
+    std::printf("AADR-Wide Date-Windowed Ancient Kinship Scan | %zu unique skeletons (from %d rows >= %d HO SNPs)\n",
+                samples.size(), raw_anc_pass, min_ho_snps);
+    std::printf("Date window: +/-%.0f yr | Active tiles: %lld / %lld (%.1f%%) | Pairs evaluated (>=%d SNPs): %lld\n",
+                cfg.date_window_yr, st.active_tiles, st.total_tiles,
+                100.0 * static_cast<double>(st.active_tiles) / std::max(1LL, st.total_tiles),
+                cfg.min_snps, st.pairs_evaluated);
+    std::printf("Timing: I/O=%.1fs | Pass1(reg P0_bg)=%.1fs | Pass2(full 584K GPU)=%.1fs (%.1fB pair-SNPs/s) | Pass3(5cM jack)=%.2fs | Total=%.1fs\n",
+                st.ms_io / 1e3, st.ms_pass1_bg / 1e3, st.ms_pass2_scan / 1e3, pair_snps_b,
+                st.ms_pass3_jack / 1e3, t_tot.ms() / 1e3);
+    std::printf("Verified Kin Pairs (P0_norm <= %.3f, Z_jack >= %.1f): %zu total%s\n",
+                cfg.max_p0_norm, cfg.min_z_jack, hits.size(),
+                st.overflowed ? " [WARNING: candidate buffer overflowed]" : "");
+    std::printf("  Identical/Twin: %d | 1st-deg: %d | 2nd-deg: %d | 3rd-deg: %d\n",
+                n_dup, n_1st, n_2nd, n_3rd);
+    std::printf("  Cross-Site (>=%.0f km): %d | Cross-Country: %d | Cross-Site + Cross-Publication: %d\n",
+                min_km_print, n_cross_site, n_cross_country, n_cross_pub);
+    std::printf("------------------------------------------------------------------------------------------------------------\n");
+    std::printf("Top Cross-Site Ancient Relatives (>=%.0f km):\n", min_km_print);
+    std::printf("%-14s %-14s %-22s %-22s %7s %6s %7s %6s %6s %-14s\n",
+                "ID_A", "ID_B", "Pop_A", "Pop_B", "Dist_km", "dYr", "nSNPs", "P0_n", "Z_jk", "Degree");
+    int shown = 0;
+    for (int idx : cross_indices) {
+        if (shown >= top_n) break;
+        const auto& h = hits[idx];
+        const auto& A = samples[h.idx_a];
+        const auto& B = samples[h.idx_b];
+        std::printf("%-14s %-14s %-22s %-22s %7.0f %6.0f %7d %6.4f %6.1f %-14s\n",
+                    A.genetic_id.substr(0, 14).c_str(), B.genetic_id.substr(0, 14).c_str(),
+                    A.pop.substr(0, 22).c_str(), B.pop.substr(0, 22).c_str(),
+                    h.dist_km, h.date_diff_yr, h.n_snps, h.p0_norm, h.z_jack, h.degree.c_str());
+        ++shown;
+    }
+    if (!out_tsv.empty()) std::printf("Full verified table written to: %s\n", out_tsv.c_str());
+    std::printf("============================================================================================================\n");
+    return 0;
+}
+
 static int cmd_pca(const CliArgs& a) {
     Timer t_io;
     auto ds = open_dataset(a.get("geno"));
@@ -1325,6 +1578,7 @@ int main(int argc, char** argv) {
         if (args.cmd == "rotate")    return cmd_rotate(args);
         if (args.cmd == "relatives") return cmd_relatives(args);
         if (args.cmd == "kinship")   return cmd_kinship(args);
+        if (args.cmd == "ancient-kin") return cmd_ancient_kin(args);
         if (args.cmd == "pca")       return cmd_pca(args);
         if (args.cmd == "dates")     return cmd_dates(args);
         if (args.cmd == "admixture") return cmd_admixture(args);
