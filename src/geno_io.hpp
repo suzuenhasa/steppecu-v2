@@ -91,7 +91,8 @@ PackedCohort load_cohort(const DatasetIndex& ds,
                          int force_ploidy = 0, // 0 = auto-detect per sample, 1 = pseudohap, 2 = diploid
                          const std::string& merge_vcf_path = "",
                          const std::string& merge_pop_name = "",
-                         bool merge_pseudohaploid = false);
+                         bool merge_pseudohaploid = false,
+                         const std::string& merge_raw_path = "");
 
 // Load specific dataset individual indices (in exact requested order) into canonical
 // individual-major 2-bit packed bytes [ind_indices.size() * bytes_per_ind].

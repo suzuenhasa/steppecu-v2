@@ -446,4 +446,253 @@ GwasResult run_gwas_gpu(const DatasetIndex& ds,
     return res;
 }
 
+// ============================================================================================
+// Exhaustive Pairwise SNP x SNP Epistasis GWAS Kernel (32x32 Shared-Memory Tiled FP32)
+// ============================================================================================
+
+namespace {
+
+constexpr int kEpiTile = 32;
+constexpr int kEpiNChunk = 32;
+
+struct EpiHitDev {
+    int32_t i, j;
+    float beta, se, tstat;
+};
+
+__global__ void epistasis_tiled_kernel(const float* __restrict__ G,   // [K * N], row-major standardized
+                                       const float* __restrict__ ry,  // [K], g_i . y
+                                       const float* __restrict__ y,   // [N], standardized residualized pheno
+                                       int K, int N, int df, int n_tiles,
+                                       float min_abs_t,
+                                       EpiHitDev* __restrict__ out_hits,
+                                       int max_hits,
+                                       int* __restrict__ out_count) {
+    // Decode upper-triangular tile (tileA <= tileB)
+    int tileA = 0, rem = blockIdx.x, row = n_tiles;
+    while (rem >= row) { rem -= row; ++tileA; --row; }
+    const int tileB = tileA + rem;
+
+    const int a = threadIdx.y; // 0..31
+    const int b = threadIdx.x; // 0..31
+    const int I = tileA * kEpiTile + a;
+    const int J = tileB * kEpiTile + b;
+    const bool active = (I < K && J < K && I < J);
+
+    __shared__ float sI[kEpiTile][kEpiNChunk + 1];
+    __shared__ float sJ[kEpiTile][kEpiNChunk + 1];
+    __shared__ float sY[kEpiNChunk];
+
+    const int tid = a * kEpiTile + b; // 0..1023
+    const int lr = tid >> 5;
+    const int lc = tid & 31;
+    const int gI = tileA * kEpiTile + lr;
+    const int gJ = tileB * kEpiTile + lr;
+
+    float s_ij = 0.0f, s_ix = 0.0f, s_jx = 0.0f, s_xx = 0.0f, s_xy = 0.0f;
+
+    for (int n0 = 0; n0 < N; n0 += kEpiNChunk) {
+        const int cn = min(kEpiNChunk, N - n0);
+        if (lc < cn && gI < K) sI[lr][lc] = G[static_cast<size_t>(gI) * N + (n0 + lc)];
+        else sI[lr][lc] = 0.0f;
+        if (lc < cn && gJ < K) sJ[lr][lc] = G[static_cast<size_t>(gJ) * N + (n0 + lc)];
+        else sJ[lr][lc] = 0.0f;
+        if (tid < cn) sY[tid] = y[n0 + tid];
+        __syncthreads();
+
+        if (active) {
+            #pragma unroll 4
+            for (int k = 0; k < cn; ++k) {
+                const float ga = sI[a][k];
+                const float gb = sJ[b][k];
+                const float x  = ga * gb;
+                s_ij += x;
+                s_ix += ga * x;
+                s_jx += gb * x;
+                s_xx += x * x;
+                s_xy += x * sY[k];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        const float Nf = static_cast<float>(N);
+        const float det2 = Nf * Nf - s_ij * s_ij;
+        if (det2 > 1e-4f * Nf * Nf) {
+            const float inv_det2 = 1.0f / det2;
+            const float u1 = (Nf * s_ix - s_ij * s_jx) * inv_det2;
+            const float u2 = (Nf * s_jx - s_ij * s_ix) * inv_det2;
+            const float v_xx = s_xx - (s_ij * s_ij) / Nf;
+            const float denom_x = v_xx - (u1 * s_ix + u2 * s_jx);
+            if (denom_x > 1e-4f * Nf) {
+                const float ryi = ry[I];
+                const float ryj = ry[J];
+                const float b1_0 = (Nf * ryi - s_ij * ryj) * inv_det2;
+                const float b2_0 = (Nf * ryj - s_ij * ryi) * inv_det2;
+                const float xpy = s_xy - (u1 * ryi + u2 * ryj);
+                const float beta = xpy / denom_x;
+                const float rss0 = Nf - (b1_0 * ryi + b2_0 * ryj);
+                const float rss = fmaxf(1e-6f, rss0 - beta * xpy);
+                const float se = sqrtf((rss / static_cast<float>(df)) / denom_x);
+                const float tstat = (se > 1e-9f) ? (beta / se) : 0.0f;
+                if (fabsf(tstat) >= min_abs_t) {
+                    const int slot = atomicAdd(out_count, 1);
+                    if (slot < max_hits) {
+                        out_hits[slot] = {I, J, beta, se, tstat};
+                    }
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+EpistasisResult run_epistasis_gpu(const DatasetIndex& ds,
+                                  const PackedCohort& cohort,
+                                  const std::vector<double>& pheno,
+                                  const std::vector<double>& cov_matrix,
+                                  int n_cov,
+                                  int chrom_filter,
+                                  int max_snps,
+                                  double min_maf,
+                                  double max_miss,
+                                  double min_abs_t) {
+    EpistasisResult res;
+    const int N = cohort.n_ind;
+    const int M = cohort.n_snp;
+    if (static_cast<int>(pheno.size()) != N) throw std::runtime_error("epistasis: pheno length != N");
+    res.n_samples = N;
+
+    // 1. Residualize & standardize y against [1, PCA covariates]
+    int P = 0;
+    auto U_d = orthonormalize_covs(cov_matrix, N, n_cov, P);
+    std::vector<double> yr = pheno;
+    for (int p = 0; p < P; ++p) {
+        double dot = 0.0;
+        for (int i = 0; i < N; ++i) dot += U_d[static_cast<size_t>(i) * P + p] * yr[i];
+        for (int i = 0; i < N; ++i) yr[i] -= dot * U_d[static_cast<size_t>(i) * P + p];
+    }
+    double y_ss = 0.0;
+    for (int i = 0; i < N; ++i) y_ss += yr[i] * yr[i];
+    if (y_ss <= 1e-12) throw std::runtime_error("epistasis: phenotype has zero residual variance");
+    const double y_scale = std::sqrt(static_cast<double>(N) / y_ss);
+    std::vector<float> h_y(N);
+    for (int i = 0; i < N; ++i) h_y[i] = static_cast<float>(yr[i] * y_scale);
+
+    // 2. Select & standardize passing SNPs [K * N]
+    std::vector<int> kept_snps;
+    std::vector<float> h_G;
+    std::vector<float> h_ry;
+    kept_snps.reserve(std::min(M, max_snps));
+    h_G.reserve(static_cast<size_t>(std::min(M, max_snps)) * N);
+    h_ry.reserve(std::min(M, max_snps));
+
+    const size_t bpr = cohort.bytes_per_ind;
+    std::vector<float> tmp(N);
+    for (int s = 0; s < M; ++s) {
+        if (!cohort.snp_autosome[s]) continue;
+        if (chrom_filter > 0 && ds.snps[s].chrom != chrom_filter) continue;
+        const size_t sb = static_cast<size_t>(s >> 2);
+        const int ssh = (3 - (s & 3)) * 2;
+        int n_obs = 0;
+        double sum = 0.0;
+        for (int i = 0; i < N; ++i) {
+            uint8_t code = (cohort.packed[static_cast<size_t>(i) * bpr + sb] >> ssh) & 3u;
+            if (code <= 2u) {
+                tmp[i] = static_cast<float>(code);
+                sum += static_cast<double>(code);
+                ++n_obs;
+            } else {
+                tmp[i] = -1.0f;
+            }
+        }
+        if (n_obs < N * (1.0 - max_miss) || n_obs < 10) continue;
+        const double mean = sum / static_cast<double>(n_obs);
+        const double af = 0.5 * mean;
+        const double maf = std::min(af, 1.0 - af);
+        if (maf < min_maf) continue;
+
+        double ss = 0.0;
+        for (int i = 0; i < N; ++i) {
+            float v = (tmp[i] >= 0.0f) ? (tmp[i] - static_cast<float>(mean)) : 0.0f;
+            tmp[i] = v;
+            ss += static_cast<double>(v) * static_cast<double>(v);
+        }
+        if (ss <= 1e-8) continue;
+        const float sc = static_cast<float>(std::sqrt(static_cast<double>(N) / ss));
+        double dot_y = 0.0;
+        for (int i = 0; i < N; ++i) {
+            tmp[i] *= sc;
+            dot_y += static_cast<double>(tmp[i]) * static_cast<double>(h_y[i]);
+        }
+        kept_snps.push_back(s);
+        h_G.insert(h_G.end(), tmp.begin(), tmp.end());
+        h_ry.push_back(static_cast<float>(dot_y));
+        if (max_snps > 0 && static_cast<int>(kept_snps.size()) >= max_snps) break;
+    }
+
+    const int K = static_cast<int>(kept_snps.size());
+    res.n_snps_tested = K;
+    res.n_pairs_tested = static_cast<long long>(K) * (K - 1) / 2;
+    if (K < 2) return res;
+
+    const int df = std::max(1, N - P - 3);
+    constexpr int kMaxEpiHits = 500000;
+
+    Timer t_gpu;
+    float *d_G = nullptr, *d_ry = nullptr, *d_y = nullptr;
+    EpiHitDev* d_hits = nullptr;
+    int* d_cnt = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_G, h_G.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ry, K * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_y, N * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_hits, static_cast<size_t>(kMaxEpiHits) * sizeof(EpiHitDev)));
+    CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(d_G, h_G.data(), h_G.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ry, h_ry.data(), K * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_y, h_y.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_cnt, 0, sizeof(int)));
+
+    const int n_tiles = (K + kEpiTile - 1) / kEpiTile;
+    const int n_tile_pairs = n_tiles * (n_tiles + 1) / 2;
+    epistasis_tiled_kernel<<<n_tile_pairs, dim3(kEpiTile, kEpiTile)>>>(
+        d_G, d_ry, d_y, K, N, df, n_tiles, static_cast<float>(min_abs_t),
+        d_hits, kMaxEpiHits, d_cnt);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    int n_found = 0;
+    CUDA_CHECK(cudaMemcpy(&n_found, d_cnt, sizeof(int), cudaMemcpyDeviceToHost));
+    const int n_copy = std::min(n_found, kMaxEpiHits);
+    std::vector<EpiHitDev> h_hits(n_copy);
+    if (n_copy > 0) {
+        CUDA_CHECK(cudaMemcpy(h_hits.data(), d_hits, static_cast<size_t>(n_copy) * sizeof(EpiHitDev), cudaMemcpyDeviceToHost));
+    }
+    res.ms_gpu = t_gpu.ms();
+
+    cudaFree(d_G); cudaFree(d_ry); cudaFree(d_y); cudaFree(d_hits); cudaFree(d_cnt);
+
+    res.hits.reserve(n_copy);
+    for (int c = 0; c < n_copy; ++c) {
+        const auto& r = h_hits[c];
+        const int si = kept_snps[r.i];
+        const int sj = kept_snps[r.j];
+        EpistasisHit h;
+        h.snp_i = si; h.snp_j = sj;
+        h.chrom_i = ds.snps[si].chrom; h.pos_i = ds.snps[si].pos;
+        h.chrom_j = ds.snps[sj].chrom; h.pos_j = ds.snps[sj].pos;
+        h.beta_int = static_cast<double>(r.beta);
+        h.se_int = static_cast<double>(r.se);
+        h.t_stat = static_cast<double>(r.tstat);
+        h.p = pchisq_upper(h.t_stat * h.t_stat, 1);
+        res.hits.push_back(h);
+    }
+    std::sort(res.hits.begin(), res.hits.end(), [](const EpistasisHit& a, const EpistasisHit& b) {
+        return std::fabs(a.t_stat) > std::fabs(b.t_stat);
+    });
+    return res;
+}
+
 } // namespace steppe

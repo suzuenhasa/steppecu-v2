@@ -2,6 +2,7 @@
 #include "cpu_oracle.hpp"
 #include "fstats_gpu.cuh"
 #include "geno_io.hpp"
+#include "convert_io.hpp"
 #include "fastq_caller.hpp"
 #include "gvcf_ingest.hpp"
 #include "qpadm_solver.cuh"
@@ -11,6 +12,7 @@
 #include "admixture_gpu.cuh"
 #include "gwas_gpu.cuh"
 #include "fst_hmm_gpu.cuh"
+#include "prs_time_gpu.cuh"
 
 #include <algorithm>
 #include <array>
@@ -40,6 +42,7 @@ static void print_usage() {
         "  qpwave     Direct-from-genotypes exact qpWave rank test (allsnps YES/NO)\n"
         "  qpadm      Direct-from-genotypes exact K-way qpAdm (2..12-way) + rank + popdrop + SE\n"
         "  rotate     GPU-batched rotating/combinatorial K-way qpAdm sweep (thousands/sec!)\n"
+        "  stress-qpadm Outgroup-robustness stress test (models x N random Right subsets on GPU!)\n"
         "  relatives  Scan 1 individual or WGS (--merge-vcf) vs ALL 27,594 AADR individuals\n"
         "  kinship    All-pairs KING-robust + READv2 relatedness within selected populations\n"
         "  ancient-kin Database-wide date-windowed ancient kinship & cross-site migrant hunter\n"
@@ -47,16 +50,21 @@ static void print_usage() {
         "  dates      Turbo FP32 cuFFT DATES admixture dating (generations + chrom jackknife)\n"
         "  admixture  Turbo fused 2-bit FP32 SQUAREM ADMIXTURE ancestry clustering\n"
         "  gwas       Fast GPU linear/logistic GWAS with automatic PCA covariates\n"
+        "  epistasis  Exhaustive pairwise SNP x SNP gene-interaction GWAS (tiled FP32 GPU!)\n"
         "  fst        All-pairs Hudson & Weir-Cockerham FST matrix\n"
         "  pbs        Sliding-window Population Branch Statistic (selection scan: LCT, SLC24A5...)\n"
         "  roh        Register-packed FP32 HMM Runs of Homozygosity (inbreeding/bottlenecks)\n"
         "  ibd        Register-packed 1-thread/pair FP32 3-state IBD segment detector\n"
+        "  paint      Chromosome-by-chromosome local ancestry painting (GPU FP32 diploid HMM!)\n"
+        "  prs-time   10,000-year ancient natural selection & polygenic trajectory scan on GPU!\n"
         "  call-fastq Alignment-free 31-mer diploid SNP caller from raw 30x WGS FASTQ -> .vcf.gz\n"
         "  ingest-gvcf Liftover + END= reference-block gVCF ingest (GRCh38/37 WGS -> panel .vcf.gz)\n"
+        "  convert    Cross-format converter (PLINK <-> TGENO <-> GENO <-> VCF, & 23andMe/Ancestry raw)\n"
         "  selftest   Verify GPU kernels & null-space qpAdm against pure-CPU FP64 oracle\n\n"
         "Common Options:\n"
         "  --geno <prefix>         Dataset prefix (.geno/.snp/.ind or .bed/.bim/.fam)\n"
         "  --merge-vcf <file>      Merge personal WGS .vcf or .vcf.gz on the fly!\n"
+        "  --merge-raw <file>      Merge 23andMe/AncestryDNA/MyHeritage/FTDNA raw .txt/.csv/.gz on the fly!\n"
         "  --merge-pop <name>      Population label for merged VCF sample(s) [default: WGS]\n"
         "  --merge-pseudohap       Sample 1 random allele at het sites when merging VCF\n"
         "  --blgsize <Morgans>     Jackknife block size in Morgans [default: 0.05 = 5 cM]\n"
@@ -168,7 +176,7 @@ static int cmd_f2(const CliArgs& a) {
 
     Timer t_io;
     auto cohort = load_cohort(ds, unique_pops(pops), a.get_d("blgsize", 0.05), a.get_i("ploidy", 0),
-                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
     double ms_io = t_io.ms();
 
     Timer t_gpu;
@@ -210,7 +218,7 @@ static int cmd_f3(const CliArgs& a) {
 
     Timer t_io;
     auto cohort = load_cohort(ds, unique_pops(all), a.get_d("blgsize", 0.05), a.get_i("ploidy", 0),
-                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
     double ms_io = t_io.ms();
 
     Timer t_gpu;
@@ -255,7 +263,7 @@ static int cmd_f4(const CliArgs& a) {
 
     Timer t_io;
     auto cohort = load_cohort(ds, unique_pops(all), a.get_d("blgsize", 0.05), a.get_i("ploidy", 0),
-                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
     double ms_io = t_io.ms();
 
     Timer t_gpu;
@@ -302,7 +310,7 @@ static int cmd_qpwave(const CliArgs& a) {
 
     Timer t_io;
     auto cohort = load_cohort(ds, unique_pops(all), a.get_d("blgsize", 0.05), a.get_i("ploidy", 0),
-                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
     double ms_io = t_io.ms();
 
     Timer t_gpu;
@@ -361,7 +369,7 @@ static int cmd_qpadm(const CliArgs& a) {
 
     Timer t_io;
     auto cohort = load_cohort(ds, unique_pops(all), a.get_d("blgsize", 0.05), a.get_i("ploidy", 0),
-                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
     double ms_io = t_io.ms();
 
     Timer t_gpu;
@@ -454,7 +462,7 @@ static int cmd_rotate(const CliArgs& a) {
 
     Timer t_io;
     auto cohort = load_cohort(ds, unique_pops(all), a.get_d("blgsize", 0.05), a.get_i("ploidy", 0),
-                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
     double ms_io = t_io.ms();
 
     Timer t_gpu_f4;
@@ -604,12 +612,272 @@ static int cmd_rotate(const CliArgs& a) {
     return 0;
 }
 
+static int cmd_stress_qpadm(const CliArgs& a) {
+    auto ds = open_dataset(a.get("geno"));
+    const std::string target = a.get("target");
+    auto left_single = split_csv(a.get("left"));
+    auto pool = split_csv(a.get("pool"));
+    auto right_base = split_csv(a.get("right-base", "Mbuti"));
+    auto right_pool = split_csv(a.get("right-pool"));
+    const int n_subsets = a.get_i("n-subsets", 100);
+    const double min_p = a.get_d("min-p", 0.05);
+    const double fudge = a.get_d("fudge", 1e-4);
+    const int top_n = a.get_i("top", 15);
+    const uint64_t seed = static_cast<uint64_t>(a.get_i("seed", 42));
+    const std::string out_tsv = a.get("out");
+
+    if (target.empty() || right_base.empty() || right_pool.empty()) {
+        throw std::runtime_error("stress-qpadm requires --target T (--left L1,... OR --pool P1,... --k K) --right-base Mbuti[,...] --right-pool R1,R2,...");
+    }
+
+    int K = 0;
+    std::vector<std::string> L_names;
+    std::vector<std::vector<int>> left_combos;
+    if (!left_single.empty()) {
+        K = static_cast<int>(left_single.size());
+        L_names = left_single;
+        std::vector<int> c(K);
+        for (int i = 0; i < K; ++i) c[i] = i;
+        left_combos.push_back(std::move(c));
+    } else if (!pool.empty()) {
+        K = a.get_i("k", 3);
+        L_names = pool;
+        if (K < 2 || K > std::min<int>(kMaxQpAdmK, static_cast<int>(pool.size()))) {
+            throw std::runtime_error("stress-qpadm: invalid --k");
+        }
+        std::vector<int> cur;
+        generate_combinations(static_cast<int>(pool.size()), K, 0, cur, left_combos);
+    } else {
+        throw std::runtime_error("stress-qpadm requires --left or --pool");
+    }
+
+    const int n_rbase_extra = static_cast<int>(right_base.size()) - 1;
+    const int r_pick = a.get_i("right-size", std::min<int>(8, std::max<int>(K, static_cast<int>(right_pool.size()) - 2)));
+    if (r_pick < 1 || r_pick > static_cast<int>(right_pool.size())) {
+        throw std::runtime_error("stress-qpadm: invalid --right-size");
+    }
+    if (n_rbase_extra + r_pick < K || n_rbase_extra + r_pick > kMaxQpAdmR) {
+        throw std::runtime_error("stress-qpadm: total right diffs must be in [K, 32]");
+    }
+
+    std::vector<std::string> all = {target};
+    all.insert(all.end(), L_names.begin(), L_names.end());
+    all.insert(all.end(), right_base.begin(), right_base.end());
+    all.insert(all.end(), right_pool.begin(), right_pool.end());
+
+    Timer t_io;
+    auto cohort = load_cohort(ds, unique_pops(all), a.get_d("blgsize", 0.05), a.get_i("ploidy", 0),
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
+    double ms_io = t_io.ms();
+
+    Timer t_f4;
+    GpuCohort gpu;
+    gpu.upload_and_decode(cohort);
+    auto pmap = make_pop_index(cohort);
+
+    const int anchor_T = pmap.at(target);
+    const int anchor_O = pmap.at(right_base[0]);
+    std::vector<int> L_pops, R_pops;
+    for (const auto& s : L_names) L_pops.push_back(pmap.at(s));
+    for (size_t j = 1; j < right_base.size(); ++j) R_pops.push_back(pmap.at(right_base[j]));
+    for (const auto& s : right_pool) R_pops.push_back(pmap.at(s));
+
+    double* d_sum = nullptr;
+    int32_t* d_cnt = nullptr;
+    gpu.compute_f4_tensor_device(anchor_T, L_pops, anchor_O, R_pops, true, {}, &d_sum, &d_cnt);
+    double ms_f4 = t_f4.ms();
+
+    // Generate `n_subsets` deterministic random Right-outgroup subsets from right_pool
+    auto splitmix = [](uint64_t& st) -> uint64_t {
+        uint64_t z = (st += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    };
+    uint64_t rng = seed ? seed : 42ULL;
+    const int rp_n = static_cast<int>(right_pool.size());
+    std::vector<std::vector<int>> r_subsets(n_subsets);
+    std::vector<int> perm(rp_n);
+    for (int i = 0; i < rp_n; ++i) perm[i] = i;
+    for (int s = 0; s < n_subsets; ++s) {
+        for (int i = 0; i < r_pick; ++i) {
+            int j = i + static_cast<int>(splitmix(rng) % static_cast<uint64_t>(rp_n - i));
+            std::swap(perm[i], perm[j]);
+        }
+        r_subsets[s].assign(perm.begin(), perm.begin() + r_pick);
+        std::sort(r_subsets[s].begin(), r_subsets[s].end());
+    }
+
+    // Build all (model, right_subset) specs (skipping any overlap between Left and chosen Right)
+    struct SpecMeta { int model_idx; int sub_idx; };
+    std::vector<RotateModelSpec> specs;
+    std::vector<SpecMeta> smeta;
+    specs.reserve(left_combos.size() * static_cast<size_t>(n_subsets));
+    smeta.reserve(left_combos.size() * static_cast<size_t>(n_subsets));
+
+    for (size_t m = 0; m < left_combos.size(); ++m) {
+        for (int s = 0; s < n_subsets; ++s) {
+            bool overlap = false;
+            for (int a_i = 0; a_i < K && !overlap; ++a_i) {
+                const std::string& ln = L_names[left_combos[m][a_i]];
+                for (const auto& rb : right_base) if (ln == rb) { overlap = true; break; }
+                for (int ri : r_subsets[s]) if (ln == right_pool[ri]) { overlap = true; break; }
+            }
+            if (overlap) continue;
+            RotateModelSpec sp;
+            sp.nL = K;
+            for (int a_i = 0; a_i < K; ++a_i) sp.L_idx[a_i] = left_combos[m][a_i];
+            int rc = 0;
+            for (int b = 0; b < n_rbase_extra; ++b) sp.R_idx[rc++] = b;
+            for (int ri : r_subsets[s]) sp.R_idx[rc++] = n_rbase_extra + ri;
+            sp.nR = rc;
+            specs.push_back(sp);
+            smeta.push_back({static_cast<int>(m), s});
+        }
+    }
+
+    // Solve on GPU in chunks of 65,536 specs
+    Timer t_batch;
+    std::vector<RotateModelResult> all_res;
+    all_res.reserve(specs.size());
+    constexpr size_t kChunk = 65536;
+    for (size_t off = 0; off < specs.size(); off += kChunk) {
+        const size_t cn = std::min(kChunk, specs.size() - off);
+        std::vector<RotateModelSpec> chunk(specs.begin() + off, specs.begin() + off + cn);
+        auto res = fit_qpadm_batch_gpu(d_sum, d_cnt, static_cast<int>(L_pops.size()),
+                                       static_cast<int>(R_pops.size()), gpu.n_blocks(),
+                                       chunk, fudge, false, min_p);
+        all_res.insert(all_res.end(), res.begin(), res.end());
+    }
+    double ms_batch = t_batch.ms();
+    cudaFree(d_sum);
+    cudaFree(d_cnt);
+
+    // Aggregate per Left model
+    struct ModelStress {
+        int m_idx = 0;
+        int n_eval = 0, n_feas = 0, n_pass = 0;
+        std::vector<double> p_vals;
+        std::vector<double> w_pass[kMaxQpAdmK];
+        double pass_rate = 0.0, med_p = 0.0;
+    };
+    std::vector<ModelStress> agg(left_combos.size());
+    for (size_t m = 0; m < left_combos.size(); ++m) agg[m].m_idx = static_cast<int>(m);
+
+    for (size_t k = 0; k < all_res.size(); ++k) {
+        const auto& r = all_res[k];
+        if (!r.ok) continue;
+        auto& ag = agg[smeta[k].model_idx];
+        ++ag.n_eval;
+        if (r.feasible) ++ag.n_feas;
+        ag.p_vals.push_back(r.p);
+        if (r.feasible && r.p >= min_p) {
+            ++ag.n_pass;
+            for (int i = 0; i < K; ++i) ag.w_pass[i].push_back(r.weights[i]);
+        }
+    }
+    for (auto& ag : agg) {
+        ag.pass_rate = (ag.n_eval > 0) ? (100.0 * ag.n_pass / ag.n_eval) : 0.0;
+        if (!ag.p_vals.empty()) {
+            std::sort(ag.p_vals.begin(), ag.p_vals.end());
+            ag.med_p = ag.p_vals[ag.p_vals.size() / 2];
+        }
+        for (int i = 0; i < K; ++i) std::sort(ag.w_pass[i].begin(), ag.w_pass[i].end());
+    }
+    std::sort(agg.begin(), agg.end(), [](const ModelStress& x, const ModelStress& y) {
+        if (std::fabs(x.pass_rate - y.pass_rate) > 1e-6) return x.pass_rate > y.pass_rate;
+        return x.med_p > y.med_p;
+    });
+
+    if (!out_tsv.empty()) {
+        FILE* fp = std::fopen(out_tsv.c_str(), "w");
+        if (!fp) throw std::runtime_error("Cannot write stress-qpadm TSV: " + out_tsv);
+        std::fprintf(fp, "Rank\tSources\tnEval\tnFeas\tnPass\tPassRate_pct\tMedian_p\tWeights_Med_MinMax\n");
+        for (size_t i = 0; i < agg.size(); ++i) {
+            const auto& ag = agg[i];
+            if (ag.n_eval == 0) continue;
+            std::string srcs, wdesc;
+            for (int c = 0; c < K; ++c) {
+                if (c) { srcs += ","; wdesc += "; "; }
+                srcs += L_names[left_combos[ag.m_idx][c]];
+                if (!ag.w_pass[c].empty()) {
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "%.3f[%.3f-%.3f]",
+                                  ag.w_pass[c][ag.w_pass[c].size() / 2],
+                                  ag.w_pass[c].front(), ag.w_pass[c].back());
+                    wdesc += buf;
+                } else {
+                    wdesc += "n/a";
+                }
+            }
+            std::fprintf(fp, "%zu\t%s\t%d\t%d\t%d\t%.2f\t%.5f\t%s\n",
+                         i + 1, srcs.c_str(), ag.n_eval, ag.n_feas, ag.n_pass,
+                         ag.pass_rate, ag.med_p, wdesc.c_str());
+        }
+        std::fclose(fp);
+    }
+
+    const double rate = static_cast<double>(specs.size()) / std::max(1e-3, ms_batch * 1e-3);
+    std::printf("====================================================================================================\n");
+    std::printf("GPU Outgroup-Robustness Stress Test (stress-qpadm) | Target: %s | K=%d | Left models: %zu | Right subsets: %d\n",
+                target.c_str(), K, left_combos.size(), n_subsets);
+    std::printf("Total exact allsnps:YES fits solved: %zu | I/O=%.1f ms | GPU F4=%.1f ms | GPU solve=%.1f ms (%.0f fits/sec!)\n",
+                specs.size(), ms_io, ms_f4, ms_batch, rate);
+    std::printf("----------------------------------------------------------------------------------------------------\n");
+    int shown = 0;
+    for (const auto& ag : agg) {
+        if (ag.n_eval == 0 || shown >= top_n) break;
+        ++shown;
+        std::printf("#%-2d Pass=%5.1f%% (%3d/%3d) med_p=%.4f | ",
+                    shown, ag.pass_rate, ag.n_pass, ag.n_eval, ag.med_p);
+        for (int c = 0; c < K; ++c) {
+            const std::string& sn = L_names[left_combos[ag.m_idx][c]];
+            if (!ag.w_pass[c].empty()) {
+                std::printf("%s=%.3f[%.2f-%.2f] ", sn.c_str(),
+                            ag.w_pass[c][ag.w_pass[c].size() / 2],
+                            ag.w_pass[c].front(), ag.w_pass[c].back());
+            } else {
+                std::printf("%s=n/a ", sn.c_str());
+            }
+        }
+        std::printf("\n");
+    }
+
+    // Killer-outgroup sensitivity breakdown for the #1 model!
+    if (!agg.empty() && agg[0].n_eval > 0) {
+        const int best_m = agg[0].m_idx;
+        std::vector<int> with_n(rp_n, 0), with_p(rp_n, 0), wo_n(rp_n, 0), wo_p(rp_n, 0);
+        for (size_t k = 0; k < all_res.size(); ++k) {
+            if (smeta[k].model_idx != best_m || !all_res[k].ok) continue;
+            const bool pass = (all_res[k].feasible && all_res[k].p >= min_p);
+            std::vector<uint8_t> has(rp_n, 0);
+            for (int ri : r_subsets[smeta[k].sub_idx]) has[ri] = 1;
+            for (int ri = 0; ri < rp_n; ++ri) {
+                if (has[ri]) { ++with_n[ri]; if (pass) ++with_p[ri]; }
+                else         { ++wo_n[ri];   if (pass) ++wo_p[ri]; }
+            }
+        }
+        std::printf("----------------------------------------------------------------------------------------------------\n");
+        std::printf("Outgroup Sensitivity for #1 Model (Pass%% WITH outgroup vs WITHOUT outgroup):\n");
+        for (int ri = 0; ri < rp_n; ++ri) {
+            if (with_n[ri] == 0 || wo_n[ri] == 0) continue;
+            double pw = 100.0 * with_p[ri] / with_n[ri];
+            double pwo = 100.0 * wo_p[ri] / wo_n[ri];
+            std::printf("  %-34s  WITH=%5.1f%% (%3d/%3d)  |  WITHOUT=%5.1f%% (%3d/%3d)  |  delta=%+5.1f%%\n",
+                        right_pool[ri].c_str(), pw, with_p[ri], with_n[ri], pwo, wo_p[ri], wo_n[ri], pw - pwo);
+        }
+    }
+    std::printf("====================================================================================================\n");
+    return 0;
+}
+
 // Mode A: Scan 1 individual (or --merge-vcf WGS!) against ALL individuals in dataset (e.g. 27,594 AADR!)
 static int cmd_relatives(const CliArgs& a) {
     Timer t_tot;
     auto ds = open_dataset(a.get("geno"));
     std::string q_id = a.get("query");
     std::string merge_vcf = a.get("merge-vcf");
+    std::string merge_raw = a.get("merge-raw");
     std::string outgroup = a.get("outgroup", "Mbuti");
     const int min_snps = a.get_i("min-snps", 50000);
     const int top_n = a.get_i("top", 25);
@@ -621,9 +889,9 @@ static int cmd_relatives(const CliArgs& a) {
     PackedCohort wgs_holder;
     const uint8_t* custom_ptr = nullptr;
 
-    if (!merge_vcf.empty()) {
+    if (!merge_vcf.empty() || !merge_raw.empty()) {
         wgs_holder = load_cohort(ds, {q_pop}, 0.05, a.get_i("ploidy", 0),
-                                 merge_vcf, q_pop, a.has("merge-pseudohap"));
+                                 merge_vcf, q_pop, a.has("merge-pseudohap"), merge_raw);
         custom_ptr = wgs_holder.packed.data();
         if (q_id.empty()) q_id = q_pop;
     } else if (!q_id.empty()) {
@@ -707,7 +975,7 @@ static int cmd_kinship(const CliArgs& a) {
     const int top_n = a.get_i("top", 30);
 
     auto cohort = load_cohort(ds, unique_pops(pops), 0.05, a.get_i("ploidy", 0),
-                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
     std::vector<std::string> ids, ipops;
     for (const auto& p : cohort.pop_names) {
         auto it = ds.pop_to_inds.find(p);
@@ -1013,12 +1281,13 @@ static int cmd_pca(const CliArgs& a) {
     auto ref_cohort = load_cohort(ds, unique_pops(ref_pops), 0.05, a.get_i("ploidy", 0));
 
     PackedCohort proj_cohort;
-    bool has_proj = !proj_pops.empty() || !a.get("merge-vcf").empty();
+    bool has_proj = !proj_pops.empty() || !a.get("merge-vcf").empty() || !a.get("merge-raw").empty();
     if (has_proj) {
         std::vector<std::string> pp = proj_pops;
-        if (!a.get("merge-vcf").empty()) pp.push_back(a.get("merge-pop", "WGS"));
+        if (!a.get("merge-vcf").empty() || !a.get("merge-raw").empty()) pp.push_back(a.get("merge-pop", "WGS"));
         proj_cohort = load_cohort(ds, unique_pops(pp), 0.05, a.get_i("ploidy", 0),
-                                  a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                                  a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"),
+                                  a.get("merge-raw"));
     }
     double ms_io = t_io.ms();
 
@@ -1089,6 +1358,7 @@ static int cmd_pca(const CliArgs& a) {
     return 0;
 }
 
+
 static int cmd_dates(const CliArgs& a) {
     Timer t_io;
     auto ds = open_dataset(a.get("geno"));
@@ -1099,7 +1369,7 @@ static int cmd_dates(const CliArgs& a) {
         throw std::runtime_error("dates requires --target T --src1 S1 --src2 S2");
 
     auto cohort = load_cohort(ds, unique_pops({target, s1, s2}), 0.05, a.get_i("ploidy", 0),
-                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
     auto pmap = make_pop_index(cohort);
     double ms_io = t_io.ms();
 
@@ -1151,7 +1421,7 @@ static int cmd_admixture(const CliArgs& a) {
     const bool sq = a.get_i("squarem", 1) != 0;
 
     auto cohort = load_cohort(ds, unique_pops(pops), 0.05, a.get_i("ploidy", 0),
-                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
     double ms_io = t_io.ms();
 
     Timer t_gpu;
@@ -1195,6 +1465,7 @@ static int cmd_admixture(const CliArgs& a) {
     std::printf("==================================================================================\n");
     return 0;
 }
+
 
 static int cmd_gwas(const CliArgs& a) {
     Timer t_io;
@@ -1270,6 +1541,92 @@ static int cmd_gwas(const CliArgs& a) {
     return 0;
 }
 
+
+static int cmd_epistasis(const CliArgs& a) {
+    Timer t_io;
+    auto ds = open_dataset(a.get("geno"));
+    auto pops = split_csv(a.get("pops"));
+    if (pops.empty()) throw std::runtime_error("epistasis requires --pops P1,P2,... --pheno <file>");
+    const std::string pheno_file = a.get("pheno");
+    if (pheno_file.empty()) throw std::runtime_error("epistasis requires --pheno <ID Value file>");
+
+    const int n_pca_cov = a.get_i("pca-covs", 0);
+    const int chrom = a.get_i("chrom", 0);
+    const int max_snps = a.get_i("max-snps", 10000);
+    const double min_maf = a.get_d("min-maf", 0.05);
+    const double max_miss = a.get_d("max-miss", 0.05);
+    const double min_t = a.get_d("min-t", 4.8);
+    const int top_n = a.get_i("top", 15);
+    const std::string out_tsv = a.get("out");
+
+    auto cohort = load_cohort(ds, unique_pops(pops), 0.05, a.get_i("ploidy", 0));
+    std::vector<std::string> ids, ipops;
+    collect_cohort_ind_meta(ds, cohort, ids, ipops);
+
+    std::unordered_map<std::string, double> pm;
+    FILE* fp = std::fopen(pheno_file.c_str(), "r");
+    if (!fp) throw std::runtime_error("Cannot open pheno file: " + pheno_file);
+    char line[1024], idbuf[256];
+    double val = 0.0;
+    while (std::fgets(line, sizeof(line), fp)) {
+        if (std::sscanf(line, "%255s %lf", idbuf, &val) == 2) pm[idbuf] = val;
+    }
+    std::fclose(fp);
+    std::vector<double> pheno(cohort.n_ind, 0.0);
+    for (int i = 0; i < cohort.n_ind; ++i) {
+        auto it = pm.find(ids[i]);
+        if (it != pm.end()) pheno[i] = it->second;
+    }
+    double ms_io = t_io.ms();
+
+    Timer t_cov;
+    std::vector<double> covs;
+    int n_cov = 0;
+    if (n_pca_cov > 0) {
+        auto pca = run_smartpca_gpu(cohort, nullptr, n_pca_cov, false);
+        covs = pca.ref_coords;
+        n_cov = pca.K;
+    }
+    double ms_cov = t_cov.ms();
+
+    auto epi = run_epistasis_gpu(ds, cohort, pheno, covs, n_cov, chrom, max_snps, min_maf, max_miss, min_t);
+    const double m_pairs_s = static_cast<double>(epi.n_pairs_tested) / std::max(1.0, epi.ms_gpu * 1e3);
+
+    if (!out_tsv.empty()) {
+        FILE* ofp = std::fopen(out_tsv.c_str(), "w");
+        if (!ofp) throw std::runtime_error("Cannot write epistasis TSV: " + out_tsv);
+        std::fprintf(ofp, "Rank\tChr1\tPos1\tChr2\tPos2\tBeta_int\tSE_int\tt_stat\tP\n");
+        for (size_t i = 0; i < epi.hits.size(); ++i) {
+            const auto& h = epi.hits[i];
+            std::fprintf(ofp, "%zu\t%d\t%lld\t%d\t%lld\t%.5f\t%.5f\t%.3f\t%.3e\n",
+                         i + 1, h.chrom_i, static_cast<long long>(h.pos_i),
+                         h.chrom_j, static_cast<long long>(h.pos_j),
+                         h.beta_int, h.se_int, h.t_stat, h.p);
+        }
+        std::fclose(ofp);
+    }
+
+    std::printf("====================================================================================================\n");
+    std::printf("GPU Pairwise Epistasis GWAS | N=%d | SNPs=%d | Pairs=%lld | PCA covs=%d | Hits(|t|>=%.1f): %zu\n",
+                epi.n_samples, epi.n_snps_tested, epi.n_pairs_tested, n_cov, min_t, epi.hits.size());
+    std::printf("Timing: I/O=%.1f ms | PCA-cov=%.1f ms | GPU tiled epistasis=%.1f ms (%.1fM pairs/sec!)\n",
+                ms_io, ms_cov, epi.ms_gpu, m_pairs_s);
+    std::printf("----------------------------------------------------------------------------------------------------\n");
+    std::printf("%-4s %-16s %-16s %10s %10s %8s %11s\n",
+                "Rank", "SNP1 (chr:pos)", "SNP2 (chr:pos)", "Beta_int", "SE_int", "t_stat", "P-value");
+    int show = std::min<int>(top_n, static_cast<int>(epi.hits.size()));
+    for (int i = 0; i < show; ++i) {
+        const auto& h = epi.hits[i];
+        char s1[32], s2[32];
+        std::snprintf(s1, sizeof(s1), "%d:%lld", h.chrom_i, static_cast<long long>(h.pos_i));
+        std::snprintf(s2, sizeof(s2), "%d:%lld", h.chrom_j, static_cast<long long>(h.pos_j));
+        std::printf("%-4d %-16s %-16s %10.4f %10.4f %8.2f %11.3e\n",
+                    i + 1, s1, s2, h.beta_int, h.se_int, h.t_stat, h.p);
+    }
+    std::printf("====================================================================================================\n");
+    return 0;
+}
+
 static int cmd_fst(const CliArgs& a) {
     Timer t_io;
     auto ds = open_dataset(a.get("geno"));
@@ -1296,6 +1653,7 @@ static int cmd_fst(const CliArgs& a) {
     std::printf("==================================================================================\n");
     return 0;
 }
+
 
 static int cmd_pbs(const CliArgs& a) {
     Timer t_io;
@@ -1330,6 +1688,7 @@ static int cmd_pbs(const CliArgs& a) {
     return 0;
 }
 
+
 static int cmd_roh(const CliArgs& a) {
     Timer t_io;
     auto ds = open_dataset(a.get("geno"));
@@ -1337,7 +1696,7 @@ static int cmd_roh(const CliArgs& a) {
     if (pops.empty()) throw std::runtime_error("roh requires --pops P1[,P2,...]");
     if (!a.get("merge-vcf").empty()) pops.push_back(a.get("merge-pop", "WGS"));
     auto cohort = load_cohort(ds, unique_pops(pops), 0.05, a.get_i("ploidy", 0),
-                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
     std::vector<std::string> ids, ipops;
     collect_cohort_ind_meta(ds, cohort, ids, ipops);
     double ms_io = t_io.ms();
@@ -1377,7 +1736,7 @@ static int cmd_ibd(const CliArgs& a) {
     if (pops.empty()) throw std::runtime_error("ibd requires --pops P1[,P2,...]");
     if (!a.get("merge-vcf").empty()) pops.push_back(a.get("merge-pop", "WGS"));
     auto cohort = load_cohort(ds, unique_pops(pops), 0.05, a.get_i("ploidy", 0),
-                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"));
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
     std::vector<std::string> ids, ipops;
     collect_cohort_ind_meta(ds, cohort, ids, ipops);
     double ms_io = t_io.ms();
@@ -1424,6 +1783,282 @@ static int cmd_ibd(const CliArgs& a) {
     return 0;
 }
 
+static int cmd_paint(const CliArgs& a) {
+    Timer t_io;
+    auto ds = open_dataset(a.get("geno"));
+    const std::string target = a.get("target", a.get("merge-pop", ""));
+    auto sources = split_csv(a.get("sources"));
+    if (target.empty() || sources.size() < 2) {
+        throw std::runtime_error("paint requires --target T --sources S1,S2[,...,S6]");
+    }
+    const double gens = a.get_d("gens", 40.0);
+    const int em_iters = a.get_i("em-iters", 2);
+    const double min_cm = a.get_d("min-cm", 0.5);
+    const std::string out_tsv = a.get("out");
+
+    std::vector<std::string> all = {target};
+    all.insert(all.end(), sources.begin(), sources.end());
+    auto cohort = load_cohort(ds, unique_pops(all), 0.05, a.get_i("ploidy", 0),
+                              a.get("merge-vcf"), a.get("merge-pop", "WGS"), a.has("merge-pseudohap"), a.get("merge-raw"));
+    std::vector<std::string> ids, ipops;
+    collect_cohort_ind_meta(ds, cohort, ids, ipops);
+    auto pmap = make_pop_index(cohort);
+    int tgt_idx = pmap.at(target);
+    std::vector<int> src_idx;
+    for (const auto& s : sources) src_idx.push_back(pmap.at(s));
+    double ms_io = t_io.ms();
+
+    Timer t_gpu;
+    std::vector<PaintIndSummary> sums;
+    std::vector<PaintTract> tracts;
+    run_paint_hmm_gpu(ds, cohort, tgt_idx, src_idx, ids, sums, tracts, gens, em_iters, min_cm);
+    double ms_gpu = t_gpu.ms();
+
+    if (!out_tsv.empty()) {
+        FILE* fp = std::fopen(out_tsv.c_str(), "w");
+        if (!fp) throw std::runtime_error("Cannot write paint tracts TSV: " + out_tsv);
+        std::fprintf(fp, "Ind\tChrom\tPosStart\tPosEnd\tcM_Start\tcM_End\tLen_cM\tnSNPs\tAnc1\tAnc2\tMeanPost\n");
+        for (const auto& tr : tracts) {
+            std::fprintf(fp, "%s\t%d\t%lld\t%lld\t%.3f\t%.3f\t%.3f\t%d\t%s\t%s\t%.4f\n",
+                         ids[tr.ind_idx].c_str(), tr.chrom,
+                         static_cast<long long>(tr.pos_start), static_cast<long long>(tr.pos_end),
+                         tr.cm_start, tr.cm_end, tr.len_cm, tr.n_snps,
+                         sources[tr.anc1].c_str(), sources[tr.anc2].c_str(), tr.mean_post);
+        }
+        std::fclose(fp);
+    }
+
+    const int K = static_cast<int>(sources.size());
+    std::printf("====================================================================================================\n");
+    std::printf("GPU FP32 Local Ancestry Painting HMM | Target: %s (n=%zu) | K=%d sources | gens=%.1f | em=%d\n",
+                target.c_str(), sums.size(), K, gens, em_iters);
+    std::printf("Tracts (>=%.2f cM): %zu | Timing: I/O=%.1f ms | GPU Forward-Backward HMM=%.1f ms\n",
+                min_cm, tracts.size(), ms_io, ms_gpu);
+    std::printf("----------------------------------------------------------------------------------------------------\n");
+    // Cohort mean painted ancestry
+    std::vector<double> mean_p(K, 0.0), mean_cm(K, 0.0);
+    std::vector<int> cnt_cm(K, 0);
+    for (const auto& s : sums) {
+        for (int k = 0; k < K; ++k) {
+            mean_p[k] += s.global_prop[k];
+            if (s.n_tracts[k] > 0) { mean_cm[k] += s.mean_tract_cm[k]; cnt_cm[k] += 1; }
+        }
+    }
+    std::printf("Source Population                  Mean_Prop%%   Mean_Tract(cM)   Est_Age(gen)\n");
+    for (int k = 0; k < K; ++k) {
+        double mp = sums.empty() ? 0.0 : (100.0 * mean_p[k] / sums.size());
+        double mc = cnt_cm[k] > 0 ? (mean_cm[k] / cnt_cm[k]) : 0.0;
+        double age = mc > 0.1 ? (100.0 / mc) : 0.0;
+        std::printf("  %-32s   %6.2f%%       %7.2f cM        ~%5.1f gen\n",
+                    sources[k].c_str(), mp, mc, age);
+    }
+    if (sums.size() <= 10) {
+        std::printf("----------------------------------------------------------------------------------------------------\n");
+        for (const auto& s : sums) {
+            std::printf("  %-18s (ploidy=%d): ", s.id.c_str(), s.ploidy);
+            for (int k = 0; k < K; ++k) {
+                std::printf("%s=%.1f%% ", sources[k].substr(0, 12).c_str(), 100.0 * s.global_prop[k]);
+            }
+            std::printf("\n");
+        }
+    }
+    if (!out_tsv.empty()) std::printf("Karyogram tracts written to: %s\n", out_tsv.c_str());
+    std::printf("====================================================================================================\n");
+    return 0;
+}
+
+static int cmd_prs_time(const CliArgs& a) {
+    Timer t_tot;
+    auto ds = open_dataset(a.get("geno"));
+    const std::string anno_path = a.get("anno");
+    if (anno_path.empty()) throw std::runtime_error("prs-time requires --anno <aadr.anno>");
+
+    const std::string region = a.get("region", "west-eurasia"); // west-eurasia | east-asia | global
+    const double max_bp = a.get_d("max-bp", 10000.0);
+    const double bin_yr = a.get_d("bin-yr", 1000.0);
+    const int min_obs = a.get_i("min-obs", 300);
+    const double min_z = a.get_d("min-z", 7.0);
+    const int top_n = a.get_i("top", 25);
+    const bool include_modern = a.get_i("include-modern", 1) != 0;
+    const std::string weights_file = a.get("weights");
+    const bool scan_all = a.get_i("scan-all", weights_file.empty() ? 1 : 0) != 0;
+    const std::string out_tsv = a.get("out");
+
+    std::unordered_map<std::string, int> id_to_ds;
+    id_to_ds.reserve(static_cast<size_t>(ds.n_ind) * 2);
+    for (int i = 0; i < ds.n_ind; ++i) id_to_ds[ds.inds[i].id] = i;
+
+    std::ifstream af(anno_path);
+    if (!af) throw std::runtime_error("Cannot open AADR .anno: " + anno_path);
+    std::string hdr_line;
+    std::getline(af, hdr_line);
+    auto hdr = split_tabs(hdr_line);
+    auto find_col = [&](const std::string& needle, int fb) {
+        for (int i = 0; i < static_cast<int>(hdr.size()); ++i)
+            if (hdr[i].find(needle) != std::string::npos) return i;
+        return fb;
+    };
+    const int c_iid  = find_col("Individual ID", 2);
+    const int c_date = find_col("Date mean in BP", 10);
+    const int c_grp  = find_col("Group ID", 14);
+    const int c_ctry = find_col("Political Entity", 16);
+    const int c_lat  = find_col("Latitude", 17);
+    const int c_lon  = find_col("Longitude", 18);
+    const int c_ho   = find_col("HO snpset", 27);
+
+    std::unordered_map<std::string, std::pair<int, DatedSample>> best_by_key;
+    std::string line;
+    while (std::getline(af, line)) {
+        if (line.empty()) continue;
+        auto cols = split_tabs(line);
+        if (static_cast<int>(cols.size()) <= std::max(c_date, c_lon)) continue;
+        auto it = id_to_ds.find(cols[0]);
+        if (it == id_to_ds.end()) continue;
+        const int ds_idx = it->second;
+        const std::string& pop = ds.inds[ds_idx].pop;
+        if (pop.find("QCremove") != std::string::npos || pop.find("Ignore") != std::string::npos ||
+            pop.find("contam") != std::string::npos || pop.find("Neanderthal") != std::string::npos ||
+            pop.find("Denisova") != std::string::npos) continue;
+
+        double bp = 0.0;
+        try { bp = std::stod(cols[c_date]); } catch (...) { continue; }
+        if (bp < 0.0 || bp > max_bp) continue;
+        if (bp == 0.0 && !include_modern) continue;
+
+        double lat = 0.0, lon = 0.0;
+        bool has_c = false;
+        try {
+            lat = std::stod(cols[c_lat]);
+            lon = std::stod(cols[c_lon]);
+            if (std::isfinite(lat) && std::isfinite(lon) && std::fabs(lat) <= 90.0 && std::fabs(lon) <= 180.0) has_c = true;
+        } catch (...) {}
+
+        if (region == "west-eurasia") {
+            if (!has_c || lat < 30.0 || lat > 72.0 || lon < -12.0 || lon > 60.0) continue;
+        } else if (region == "east-asia") {
+            if (!has_c || lat < 15.0 || lat > 58.0 || lon < 95.0 || lon > 150.0) continue;
+        }
+
+        int ho = 0;
+        if (c_ho < static_cast<int>(cols.size())) {
+            try { ho = std::stoi(cols[c_ho]); } catch (...) { ho = 0; }
+        }
+        if (bp > 0.0 && ho < 30000) continue;
+
+        DatedSample s;
+        s.ds_ind_idx = ds_idx;
+        s.id = cols[0];
+        s.pop = (c_grp < static_cast<int>(cols.size()) && !cols[c_grp].empty()) ? cols[c_grp] : pop;
+        s.country = (c_ctry < static_cast<int>(cols.size())) ? cols[c_ctry] : "";
+        s.date_bp = bp;
+        s.lat = lat; s.lon = lon; s.has_coords = has_c;
+
+        std::string key = (c_iid < static_cast<int>(cols.size()) && !cols[c_iid].empty() && cols[c_iid] != "..")
+                              ? cols[c_iid] : s.id;
+        auto bit = best_by_key.find(key);
+        if (bit == best_by_key.end() || ho > bit->second.first) {
+            best_by_key[key] = {ho, std::move(s)};
+        }
+    }
+    std::vector<DatedSample> samples;
+    samples.reserve(best_by_key.size());
+    for (auto& kv : best_by_key) samples.push_back(std::move(kv.second.second));
+
+    // Optional PRS weights file: Trait Chrom Pos EffectAllele Weight
+    std::vector<PrsWeightEntry> weights;
+    if (!weights_file.empty()) {
+        std::unordered_map<uint64_t, int> snp_map;
+        snp_map.reserve(static_cast<size_t>(ds.n_snp) * 2);
+        for (int s = 0; s < ds.n_snp; ++s) {
+            if (ds.snps[s].chrom > 0 && ds.snps[s].pos > 0) {
+                uint64_t k = (static_cast<uint64_t>(ds.snps[s].chrom) << 40) | static_cast<uint64_t>(ds.snps[s].pos);
+                snp_map[k] = s;
+            }
+        }
+        std::ifstream wf(weights_file);
+        if (!wf) throw std::runtime_error("Cannot open PRS weights file: " + weights_file);
+        std::string tr, cstr, astr;
+        int64_t pos = 0;
+        double wv = 0.0;
+        while (wf >> tr >> cstr >> pos >> astr >> wv) {
+            if (tr.empty() || tr[0] == '#' || tr == "Trait") { std::getline(wf, line); continue; }
+            int ch = parse_chrom(cstr.c_str());
+            uint64_t k = (static_cast<uint64_t>(ch) << 40) | static_cast<uint64_t>(pos);
+            auto it = snp_map.find(k);
+            if (it == snp_map.end()) continue;
+            int sidx = it->second;
+            char ea = static_cast<char>(std::toupper(static_cast<unsigned char>(astr[0])));
+            PrsWeightEntry e;
+            e.trait = tr; e.chrom = ch; e.pos = pos; e.eff_allele = ea; e.weight = wv;
+            e.snp_idx = sidx;
+            if (ea == ds.snps[sidx].a1) e.flip_sign = false;
+            else if (ea == ds.snps[sidx].a2) e.flip_sign = true;
+            else continue;
+            weights.push_back(std::move(e));
+        }
+    }
+
+    auto res = run_prs_time_gpu(ds, samples, weights, scan_all, max_bp, bin_yr, min_obs, min_z);
+
+    if (!out_tsv.empty() && scan_all) {
+        FILE* fp = std::fopen(out_tsv.c_str(), "w");
+        if (!fp) throw std::runtime_error("Cannot write prs-time TSV: " + out_tsv);
+        std::fprintf(fp, "Rank\tChrom\tPos\tA1\tA2\tnObs\tAF_Early\tAF_Late\tDelta_AF\tSlope_10kyr\tZ_sel\tP_sel");
+        for (int b = 0; b < res.n_bins; ++b) std::fprintf(fp, "\tBin%d_AF", b);
+        for (int b = 0; b < res.n_bins; ++b) std::fprintf(fp, "\tBin%d_N", b);
+        std::fprintf(fp, "\n");
+        for (size_t i = 0; i < res.sweep_hits.size(); ++i) {
+            const auto& h = res.sweep_hits[i];
+            std::fprintf(fp, "%zu\t%d\t%lld\t%c\t%c\t%d\t%.4f\t%.4f\t%+.4f\t%+.4f\t%+.2f\t%.3e",
+                         i + 1, h.chrom, static_cast<long long>(h.pos), h.a1, h.a2, h.n_obs,
+                         h.af_early, h.af_late, h.delta_af, h.slope_10k, h.z_sel, h.p_sel);
+            for (int b = 0; b < res.n_bins; ++b) std::fprintf(fp, "\t%.4f", h.bin_af[b]);
+            for (int b = 0; b < res.n_bins; ++b) std::fprintf(fp, "\t%d", h.bin_n[b]);
+            std::fprintf(fp, "\n");
+        }
+        std::fclose(fp);
+    }
+
+    std::printf("====================================================================================================\n");
+    std::printf("GPU 10,000-Year Natural Selection & PRS Trajectory Scan | Region: %s | N=%d dated genomes\n",
+                region.c_str(), res.n_samples);
+    std::printf("SNPs scanned: %d | Sweep hits (|Z|>=%.1f): %zu | I/O=%.1fs | GPU=%.2fs | Total=%.1fs\n",
+                res.n_snps_tested, min_z, res.sweep_hits.size(), res.ms_io / 1e3, res.ms_gpu / 1e3, t_tot.ms() / 1e3);
+    if (scan_all && !res.sweep_hits.empty()) {
+        std::printf("----------------------------------------------------------------------------------------------------\n");
+        std::printf("Top Independent Genomic Selection Sweeps (1 Mb clumped):\n");
+        std::printf("%-4s %-15s %7s %8s %8s %9s %9s %8s %11s\n",
+                    "Rank", "Chr:Pos", "nObs", "AF_Early", "AF_Late", "Delta_AF", "Slope/10k", "Z_sel", "P_sel");
+        std::vector<std::pair<int, int64_t>> clumped;
+        int shown = 0;
+        for (const auto& h : res.sweep_hits) {
+            bool near = false;
+            for (const auto& cp : clumped) {
+                if (cp.first == h.chrom && std::llabs(cp.second - h.pos) < 1500000LL) { near = true; break; }
+            }
+            if (near) continue;
+            clumped.push_back({h.chrom, h.pos});
+            ++shown;
+            char loc[32];
+            std::snprintf(loc, sizeof(loc), "%d:%lld", h.chrom, static_cast<long long>(h.pos));
+            std::printf("%-4d %-15s %7d %8.3f %8.3f %+9.3f %+9.3f %+8.2f %11.3e\n",
+                        shown, loc, h.n_obs, h.af_early, h.af_late, h.delta_af, h.slope_10k, h.z_sel, h.p_sel);
+            if (shown >= top_n) break;
+        }
+    }
+    if (!res.trait_names.empty()) {
+        std::printf("----------------------------------------------------------------------------------------------------\n");
+        std::printf("Multi-SNP Polygenic Score (PRS) Trajectories:\n");
+        for (size_t t = 0; t < res.trait_names.size(); ++t) {
+            std::printf("  %-24s (%d SNPs) | Slope/10k=%+.4f | Z_sel=%+.2f\n",
+                        res.trait_names[t].c_str(), res.trait_n_snps[t],
+                        res.trait_slope_10k[t], res.trait_z_sel[t]);
+        }
+    }
+    std::printf("====================================================================================================\n");
+    return 0;
+}
+
 static int cmd_call_fastq(const CliArgs& a) {
     Timer t;
     auto ds = open_dataset(a.get("geno"));
@@ -1457,6 +2092,42 @@ static int cmd_ingest_gvcf(const CliArgs& a) {
                 st.called_total, st.panel_snps, st.lifted_snps, st.ref_verified_snps,
                 st.called_from_refblock, st.called_from_variant,
                 st.called_hom_a1, st.called_het, st.called_hom_a2, t.ms() * 1e-3, out_vcf.c_str());
+    return 0;
+}
+
+static int cmd_convert(const CliArgs& a) {
+    Timer t;
+    const std::string in_raw = a.get("in-raw");
+    const std::string out = a.get("out");
+    if (out.empty()) throw std::runtime_error("convert requires --out <prefix_or_vcf.gz>");
+
+    if (!in_raw.empty()) {
+        const std::string panel = a.get("panel");
+        if (panel.empty()) throw std::runtime_error("convert --in-raw requires --panel <dataset.snp>");
+        auto st = convert_raw_to_vcf(in_raw, panel, out, a.get("sample", "SAMPLE"));
+        std::printf("Converted %s raw array (%ld lines -> %ld SNPs matched, %ld strand-flipped, homA1=%ld het=%ld homA2=%ld) in %.2f s -> %s\n",
+                    st.detected_format.c_str(), st.lines_read, st.matched_snps, st.strand_flipped,
+                    st.hom_a1, st.het, st.hom_a2, t.ms() * 1e-3, out.c_str());
+        return 0;
+    }
+
+    ConvertConfig cfg;
+    cfg.in_prefix = a.get("in", a.get("geno"));
+    if (cfg.in_prefix.empty()) {
+        throw std::runtime_error("convert requires --in <prefix> (or --in-raw <raw.txt> --panel <aadr.snp>)");
+    }
+    cfg.out_prefix = out;
+    cfg.to_format = a.get("to", "tgeno");
+    cfg.pops = split_csv(a.get("pops"));
+    cfg.merge_vcf = a.get("merge-vcf");
+    cfg.merge_raw = a.get("merge-raw");
+    cfg.merge_pop = a.get("merge-pop", "MERGED");
+    cfg.merge_pseudohap = a.has("merge-pseudohap");
+
+    auto st = convert_dataset(cfg);
+    std::printf("Converted %s -> %s (%s): %d inds x %d SNPs | read=%.1f ms | write=%.1f ms\n",
+                cfg.in_prefix.c_str(), cfg.out_prefix.c_str(), cfg.to_format.c_str(),
+                st.n_ind_out, st.n_snp_out, st.ms_read, st.ms_write);
     return 0;
 }
 
@@ -1575,7 +2246,8 @@ int main(int argc, char** argv) {
         if (args.cmd == "f4")       return cmd_f4(args);
         if (args.cmd == "qpwave")   return cmd_qpwave(args);
         if (args.cmd == "qpadm")    return cmd_qpadm(args);
-        if (args.cmd == "rotate")    return cmd_rotate(args);
+        if (args.cmd == "rotate")       return cmd_rotate(args);
+        if (args.cmd == "stress-qpadm") return cmd_stress_qpadm(args);
         if (args.cmd == "relatives") return cmd_relatives(args);
         if (args.cmd == "kinship")   return cmd_kinship(args);
         if (args.cmd == "ancient-kin") return cmd_ancient_kin(args);
@@ -1583,12 +2255,16 @@ int main(int argc, char** argv) {
         if (args.cmd == "dates")     return cmd_dates(args);
         if (args.cmd == "admixture") return cmd_admixture(args);
         if (args.cmd == "gwas")      return cmd_gwas(args);
+        if (args.cmd == "epistasis") return cmd_epistasis(args);
         if (args.cmd == "fst")       return cmd_fst(args);
         if (args.cmd == "pbs")       return cmd_pbs(args);
         if (args.cmd == "roh")       return cmd_roh(args);
         if (args.cmd == "ibd")        return cmd_ibd(args);
+        if (args.cmd == "paint")       return cmd_paint(args);
+        if (args.cmd == "prs-time")    return cmd_prs_time(args);
         if (args.cmd == "call-fastq")  return cmd_call_fastq(args);
         if (args.cmd == "ingest-gvcf") return cmd_ingest_gvcf(args);
+        if (args.cmd == "convert")     return cmd_convert(args);
         if (args.cmd == "selftest")    return cmd_selftest(args);
 
         std::fprintf(stderr, "Unknown command: %s\n", args.cmd.c_str());

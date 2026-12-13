@@ -15,7 +15,7 @@ LDFLAGS   := -L$(CUDA_HOME)/lib64 -lcublas -lcusolver -lcufft -lz -lpthread
 TARGET    := steppecu
 BUILD     := build
 
-OBJS := $(BUILD)/geno_io.o $(BUILD)/fastq_caller.o $(BUILD)/gvcf_ingest.o $(BUILD)/fstats_gpu.o $(BUILD)/qpadm_solver.o $(BUILD)/relatives_gpu.o $(BUILD)/pca_gpu.o $(BUILD)/dates_gpu.o $(BUILD)/admixture_gpu.o $(BUILD)/gwas_gpu.o $(BUILD)/fst_hmm_gpu.o $(BUILD)/main.o
+OBJS := $(BUILD)/geno_io.o $(BUILD)/convert_io.o $(BUILD)/fastq_caller.o $(BUILD)/gvcf_ingest.o $(BUILD)/fstats_gpu.o $(BUILD)/qpadm_solver.o $(BUILD)/relatives_gpu.o $(BUILD)/pca_gpu.o $(BUILD)/dates_gpu.o $(BUILD)/admixture_gpu.o $(BUILD)/gwas_gpu.o $(BUILD)/fst_hmm_gpu.o $(BUILD)/prs_time_gpu.o $(BUILD)/main.o
 
 .PHONY: all clean test
 
@@ -24,7 +24,10 @@ all: $(TARGET)
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/geno_io.o: src/geno_io.cpp src/geno_io.hpp src/common.hpp | $(BUILD)
+$(BUILD)/geno_io.o: src/geno_io.cpp src/geno_io.hpp src/convert_io.hpp src/common.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD)/convert_io.o: src/convert_io.cpp src/convert_io.hpp src/geno_io.hpp src/common.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD)/fastq_caller.o: src/fastq_caller.cpp src/fastq_caller.hpp src/geno_io.hpp src/common.hpp | $(BUILD)
@@ -57,7 +60,10 @@ $(BUILD)/gwas_gpu.o: src/gwas_gpu.cu src/gwas_gpu.cuh src/geno_io.hpp src/common
 $(BUILD)/fst_hmm_gpu.o: src/fst_hmm_gpu.cu src/fst_hmm_gpu.cuh src/geno_io.hpp src/common.hpp | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILD)/main.o: src/main.cu src/geno_io.hpp src/fastq_caller.hpp src/gvcf_ingest.hpp src/fstats_gpu.cuh src/qpadm_solver.cuh src/relatives_gpu.cuh src/pca_gpu.cuh src/dates_gpu.cuh src/admixture_gpu.cuh src/gwas_gpu.cuh src/fst_hmm_gpu.cuh src/cpu_oracle.hpp src/common.hpp | $(BUILD)
+$(BUILD)/prs_time_gpu.o: src/prs_time_gpu.cu src/prs_time_gpu.cuh src/geno_io.hpp src/common.hpp | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+$(BUILD)/main.o: src/main.cu src/geno_io.hpp src/convert_io.hpp src/fastq_caller.hpp src/gvcf_ingest.hpp src/fstats_gpu.cuh src/qpadm_solver.cuh src/relatives_gpu.cuh src/pca_gpu.cuh src/dates_gpu.cuh src/admixture_gpu.cuh src/gwas_gpu.cuh src/fst_hmm_gpu.cuh src/prs_time_gpu.cuh src/cpu_oracle.hpp src/common.hpp | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(TARGET): $(OBJS)

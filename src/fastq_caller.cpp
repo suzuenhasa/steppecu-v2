@@ -49,11 +49,11 @@ static inline uint64_t mix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-// Flat open-addressed hash table + L3-resident 4 MB Bloom filter for 31-mer -> (snp_idx, allele)
-// allele bit: 0 = a1 (REF/A1 in .snp), 1 = a2 (ALT/A2 in .snp)
+// Flat open-addressed hash table + dynamically sized Bloom filter for 31-mer -> (snp_idx, allele)
+// Scales smoothly from 584K AADR SNPs (4 MB L3-resident) up to 10M+ sites (ClinVar + GWAS + AADR 2M)!
 struct KmerIndex {
-    static constexpr size_t kBloomBits = 1ULL << 25; // 33.5M bits = 4 MB -> fits 100% in L3 cache!
-    static constexpr size_t kBloomMask = kBloomBits - 1;
+    size_t bloom_bits = 1ULL << 25;
+    size_t bloom_mask = (1ULL << 25) - 1;
     std::vector<uint64_t> bloom;
 
     size_t cap = 0;
@@ -62,7 +62,10 @@ struct KmerIndex {
     std::vector<uint32_t> vals; // (snp_idx << 1) | allele_bit (0=a1, 1=a2); 0xFFFFFFFF = collision/disabled
 
     void init(size_t expected_entries) {
-        bloom.assign(kBloomBits >> 6, 0ULL);
+        bloom_bits = 1ULL << 25; // 4 MB min (L3-resident for 584K AADR)
+        while (bloom_bits < expected_entries * 16ULL) bloom_bits <<= 1;
+        bloom_mask = bloom_bits - 1;
+        bloom.assign(bloom_bits >> 6, 0ULL);
         cap = 1;
         while (cap < expected_entries * 3) cap <<= 1;
         mask = cap - 1;
@@ -71,15 +74,15 @@ struct KmerIndex {
     }
 
     inline void bloom_add(uint64_t h1, uint64_t h2) {
-        size_t b1 = h1 & kBloomMask;
-        size_t b2 = h2 & kBloomMask;
+        size_t b1 = h1 & bloom_mask;
+        size_t b2 = h2 & bloom_mask;
         bloom[b1 >> 6] |= (1ULL << (b1 & 63));
         bloom[b2 >> 6] |= (1ULL << (b2 & 63));
     }
 
     inline bool bloom_test(uint64_t h1, uint64_t h2) const {
-        size_t b1 = h1 & kBloomMask;
-        size_t b2 = h2 & kBloomMask;
+        size_t b1 = h1 & bloom_mask;
+        size_t b2 = h2 & bloom_mask;
         return ((bloom[b1 >> 6] >> (b1 & 63)) & 1ULL) &&
                ((bloom[b2 >> 6] >> (b2 & 63)) & 1ULL);
     }

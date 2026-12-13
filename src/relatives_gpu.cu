@@ -619,7 +619,8 @@ __global__ void ancient_p0_bg_hist_kernel(const uint32_t* __restrict__ bp0,
                                           const float* __restrict__ d_uz,
                                           const uint8_t* __restrict__ d_has_coord,
                                           float date_window,
-                                          float bg_chord2,
+                                          float min_bg_chord2,
+                                          float max_bg_chord2,
                                           int min_snps_sub,
                                           uint32_t* __restrict__ d_hist_reg,
                                           uint32_t* __restrict__ d_hist_all) {
@@ -701,10 +702,9 @@ __global__ void ancient_p0_bg_hist_kernel(const uint32_t* __restrict__ bp0,
             const float dx = d_ux[I] - d_ux[J];
             const float dy = d_uy[I] - d_uy[J];
             const float dz = d_uz[I] - d_uz[J];
-            // Record cross-site (>= 25 km, chord2 >= bg_chord2) peers in d_hist_reg so each
-            // individual's ancestry-matched unrelated baseline P0 can be read from its nearest
-            // non-local genetic peers (eliminating isolate/bottleneck false positives!).
-            if (dx * dx + dy * dy + dz * dz >= bg_chord2) {
+            // Record regional cross-site peers in [25 km, bg_radius_km] for unbiased local median P0_bg
+            const float c2 = dx * dx + dy * dy + dz * dz;
+            if (c2 >= min_bg_chord2 && c2 <= max_bg_chord2) {
                 atomicAdd(&d_hist_reg[static_cast<size_t>(I) * kHistBins + bin], 1u);
                 atomicAdd(&d_hist_reg[static_cast<size_t>(J) * kHistBins + bin], 1u);
             }
@@ -1085,15 +1085,17 @@ std::vector<AncientKinHit> scan_ancient_kin_gpu(const DatasetIndex& ds,
 
     const int bg_stride = 8;
     const int min_snps_sub = std::max(2000, cfg.min_snps / (bg_stride + 2));
-    // Exclude same-site (< 25 km) pairs when building ancestry-matched peer P0 baseline
+    // Regional cross-site peer window [25 km, bg_radius_km] (default 1000 km for unbiased regional median!)
     const double min_bg_rad = 25.0 / 6371.0088;
-    const float bg_chord2 = static_cast<float>(4.0 * std::sin(min_bg_rad * 0.5) * std::sin(min_bg_rad * 0.5));
+    const double max_bg_rad = std::min(cfg.bg_radius_km / 6371.0088, 3.14159265358979323846);
+    const float min_bg_chord2 = static_cast<float>(4.0 * std::sin(min_bg_rad * 0.5) * std::sin(min_bg_rad * 0.5));
+    const float max_bg_chord2 = static_cast<float>(4.0 * std::sin(max_bg_rad * 0.5) * std::sin(max_bg_rad * 0.5));
 
     if (!h_active_tiles.empty()) {
         ancient_p0_bg_hist_kernel<<<static_cast<int>(h_active_tiles.size()), dim3(kRelTile, kRelTile)>>>(
             d_bp0, d_bp1, d_bp2, d_tiles, static_cast<int>(h_active_tiles.size()),
             N, W, bg_stride, d_date, d_ux, d_uy, d_uz, d_has_coord,
-            static_cast<float>(cfg.date_window_yr), bg_chord2, min_snps_sub,
+            static_cast<float>(cfg.date_window_yr), min_bg_chord2, max_bg_chord2, min_snps_sub,
             d_hist_reg, d_hist_all);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -1108,13 +1110,16 @@ std::vector<AncientKinHit> scan_ancient_kin_gpu(const DatasetIndex& ds,
     std::vector<float> h_p0_bg(N, 0.25f);
     stats.p0_bg.resize(N, 0.25);
     for (int i = 0; i < N; ++i) {
-        uint64_t cnt_xs = 0, cnt_all = 0;
-        // 15th-lowest cross-site (>= 25 km) genetic peer P0 locks directly onto the individual's
-        // exact ancestry cluster (even for extreme isolates like Tarim Basin, Caribbean, Khoesan,
-        // WHG, or archaic genomes!) without ever being biased by same-cemetery relatives!
-        double m_xs  = hist_rank_p0(&h_hist_reg[static_cast<size_t>(i) * kHistBins], 15, &cnt_xs);
-        double m_all = hist_rank_p0(&h_hist_all[static_cast<size_t>(i) * kHistBins], 25, &cnt_all);
-        double bg = (cnt_xs >= 20) ? m_xs : ((cnt_all >= 10) ? m_all : 0.245);
+        uint64_t cnt_reg = 0, cnt_all = 0;
+        // Exact median P0 among regional cross-site peers [25 km, bg_radius_km] (unbiased for dense
+        // Europe/Anatolia/Levant!), capped by the 60th-lowest global peer (for isolates/low-diversity
+        // cohorts) so neither Europe gets tail-shrunk nor isolates get inflated!
+        double m_reg = hist_rank_p0(&h_hist_reg[static_cast<size_t>(i) * kHistBins], UINT64_MAX / 2, &cnt_reg);
+        double m_k60 = hist_rank_p0(&h_hist_all[static_cast<size_t>(i) * kHistBins], 60, &cnt_all);
+        double bg = 0.245;
+        if (cnt_reg >= 25 && cnt_all >= 80) bg = std::min(m_reg, m_k60);
+        else if (cnt_reg >= 15) bg = m_reg;
+        else if (cnt_all >= 10) bg = m_k60;
         bg = std::max(0.05, std::min(0.35, bg));
         h_p0_bg[i] = static_cast<float>(bg);
         stats.p0_bg[i] = bg;

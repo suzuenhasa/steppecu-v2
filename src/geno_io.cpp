@@ -1,4 +1,5 @@
 #include "geno_io.hpp"
+#include "convert_io.hpp"
 #include "common.hpp"
 
 #include <algorithm>
@@ -526,7 +527,8 @@ PackedCohort load_cohort(const DatasetIndex& ds,
                          int force_ploidy,
                          const std::string& merge_vcf_path,
                          const std::string& merge_pop_name,
-                         bool merge_pseudohaploid) {
+                         bool merge_pseudohaploid,
+                         const std::string& merge_raw_path) {
     PackedCohort cohort;
     cohort.n_snp = ds.n_snp;
     cohort.bytes_per_ind = static_cast<size_t>((ds.n_snp + 3) / 4);
@@ -535,7 +537,9 @@ PackedCohort load_cohort(const DatasetIndex& ds,
     // Deduplicate requested populations while preserving order, excluding merge_pop_name from base lookup
     std::vector<int> sel_ind_ids;
     cohort.pop_offsets.push_back(0);
-    bool want_merge = !merge_vcf_path.empty();
+    const bool want_merge_vcf = !merge_vcf_path.empty();
+    const bool want_merge_raw = !merge_raw_path.empty();
+    const bool want_merge = want_merge_vcf || want_merge_raw;
 
     for (const auto& pname : requested_pops) {
         if (want_merge && pname == merge_pop_name) continue; // appended via merge_vcf below
@@ -621,9 +625,23 @@ PackedCohort load_cohort(const DatasetIndex& ds,
         ::munmap(const_cast<uint8_t*>(mapped), fsize);
     }
 
-    if (want_merge) {
+    if (want_merge_vcf) {
         std::string mpop = merge_pop_name.empty() ? "WGS" : merge_pop_name;
         merge_vcf_into_cohort(ds, merge_vcf_path, mpop, merge_pseudohaploid, force_ploidy, cohort);
+    }
+    if (want_merge_raw) {
+        std::string mpop = merge_pop_name.empty() ? "RAW" : merge_pop_name;
+        std::vector<uint8_t> row;
+        auto rst = parse_raw_array_to_row(ds, merge_raw_path, row, merge_pseudohaploid);
+        cohort.packed.insert(cohort.packed.end(), row.begin(), row.end());
+        cohort.ind_ploidy.push_back(
+            (force_ploidy != 0) ? force_ploidy : (merge_pseudohaploid ? 1 : detect_ind_ploidy(row.data(), ds.n_snp)));
+        cohort.pop_names.push_back(mpop);
+        cohort.n_ind += 1;
+        cohort.pop_offsets.push_back(cohort.n_ind);
+        cohort.n_pop = static_cast<int>(cohort.pop_names.size());
+        std::fprintf(stderr, "[merge-raw] Merged %s as pop '%s': %ld/%d SNPs matched (%ld strand-flipped)\n",
+                     rst.detected_format.c_str(), mpop.c_str(), rst.matched_snps, ds.n_snp, rst.strand_flipped);
     }
 
     return cohort;

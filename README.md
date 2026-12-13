@@ -31,8 +31,10 @@ AADR=/path/to/v66.p1_HO.aadr.patch.PUB
   --target Me --left Russia_Samara_EBA_Yamnaya,Austria_N_LBK,Luxembourg_Loschbour_Mesolithic \
   --right Mbuti,Russia_UstIshim_IUP,Russia_Kostenki_UP,Russia_Malta_UP,Han,Papuan,Karitiana,Israel_Natufian,Iran_GanjDareh_N
 
-# 3. High-throughput GPU 5-way / 6-way rotating qpAdm sweep
+# 3. High-throughput GPU 5-way / 6-way rotating qpAdm sweep & outgroup-robustness stress test
 ./steppecu rotate --geno $AADR --target French --pool Pop1,Pop2,... --right Mbuti,... --k 5 --rotate-right 1
+./steppecu stress-qpadm --geno $AADR --target French --pool Pop1,Pop2,... --k 3 \
+  --right-base Mbuti --right-pool Yoruba,Han,Papuan,Karitiana,... --right-size 8 --n-subsets 200
 
 # 4. Scan your WGS (or any AADR sample) against ALL 27,594 AADR individuals (KING + READv2 + Outgroup-f3)
 ./steppecu relatives --geno $AADR --merge-vcf my_wgs.vcf.gz --merge-pop Me --outgroup Mbuti --sort f3 --top 25
@@ -52,14 +54,26 @@ AADR=/path/to/v66.p1_HO.aadr.patch.PUB
 # 7. Turbo fused-2bit FP32 SQUAREM ADMIXTURE
 ./steppecu admixture --geno $AADR --pops Yoruba,Han,French,Sardinian --k 3 --out admix_k3.tsv
 
-# 8. Fast GPU GWAS (linear FWL-OLS or --logistic IRLS, with automatic GPU PCA covariates)
+# 8. Fast GPU GWAS (linear FWL-OLS or --logistic IRLS) & exhaustive pairwise SNP x SNP Epistasis GWAS
 ./steppecu gwas --geno $AADR --pops French,English,Sardinian,Han --pheno pheno.txt --pca-covs 5
+./steppecu epistasis --geno $AADR --pops French,Russian,Sardinian,Italian_North --pheno pheno.txt --pca-covs 3 --max-snps 15000
 
-# 9. All-pairs Hudson & Weir-Cockerham FST, windowed PBS selection scan, FP32 ROH & IBD HMMs
+# 9. All-pairs Hudson & WC84 FST, windowed PBS, FP32 ROH/IBD HMMs, & Chromosome Local Ancestry Painting
 ./steppecu fst --geno $AADR --pops Mbuti,Yoruba,French,Sardinian,Han,Karitiana
 ./steppecu pbs --geno $AADR --target English --sister Han --outgroup Yoruba
 ./steppecu roh --geno $AADR --pops Karitiana,Sardinian,French --min-cm 4.0
 ./steppecu ibd --geno $AADR --pops Karitiana --min-cm 8.0
+./steppecu paint --geno $AADR --target Czechia_EBA_CordedWare \
+  --sources Russia_Samara_EBA_Yamnaya,Austria_N_LBK,Luxembourg_Loschbour_Mesolithic --gens 18 --out tracts.tsv
+
+# 10. 10,000-Year Genome-Wide Natural Selection & Ancient Polygenic Score (PRS) Trajectories
+./steppecu prs-time --geno $AADR --anno ${AADR}.anno --region west-eurasia --max-bp 10000 --min-z 10.0 --out selection.tsv
+
+# 11. Format Conversion (PLINK <-> TGENO <-> GENO <-> VCF) & Consumer Raw Array Ingest (--merge-raw)
+./steppecu convert --in $AADR --pops Mbuti,French,Han --to plink --out subset_plink
+./steppecu convert --in subset_plink --to tgeno --out subset_tgeno
+./steppecu convert --in-raw my_23andme_or_ancestry.txt --panel ${AADR}.snp --out my_array.vcf.gz
+./steppecu f2 --geno $AADR --merge-raw my_23andme_or_ancestry.txt --merge-pop Me --pops French,Belarusian,Me
 ```
 
 ## Benchmarks (NVIDIA RTX 2070, CUDA 11.8, AADR v66.p1_HO — 27,594 inds, 584,131 SNPs)
@@ -68,6 +82,7 @@ AADR=/path/to/v66.p1_HO.aadr.patch.PUB
 |---|---|---|---|---|
 | `qpadm` | 3-way Corded Ware (fit + 711-blk LOO SE + `qpWave` + `popdrop`) | **77.5 ms** solve (`0.80 s` decode+f4) | **~1.05 s** (`0.90 s` w/ `--merge-vcf` WGS) | 71.0% Yamnaya + 26.0% LBK + 3.0% WHG (`p = 0.863`, `max\|dw\| = 4.2e-13`) |
 | `rotate` | 5-way (`4,368` models) / 6-way (`8,008` models) | **333 ms** (`13,128/s`) / **341 ms** (`23,506/s`) | **1.71 s** / **1.38 s** | Exact `allsnps: YES`, zero `f2` split |
+| `stress-qpadm` | `220` 3-way models × `200` random Right subsets (`44,000` fits) | **1.13 s** (`38,807 fits/sec`) | **1.73 s** | Auto-identifies killer outgroups (`Karelia -97%` on Corded Ware) |
 | `kinship` | 286 ancient cemetery inds (`40,755` pairs × 584K SNPs) | **681 ms** (`34.95B pair-SNPs/s`) | **1.19 s** | All duplicate libraries & relatives detected |
 | `ancient-kin` | All `14,410` unique AADR v66 ancient skeletons (`16.37M` pairs ±500 yr × 584K SNPs) | **3.7 s** (`2.6 s` scan = **3.62T pair-SNPs/s** + `0.5 s` bg + `0.07 s` 5-cM jackknife) | **9.0 s** warm (`46.8 s` cold disk) | `4,959` verified kin (`Z≥5`), cross-site & cross-lab relatives + Ust'-Belaya 3,960 km QC catch |
 | `relatives` | 1-vs-ALL `27,594` AADR inds (`KING` + `READv2` + `Outgroup-f3`) | **< 0.2 s** compute (3.8 GB disk-bound) | **20.8 s** (disk read of 3.8 GB `.geno`) | `Loschbour.AG` → `Loschbour.DG` #1 + Mesolithic WHGs |
@@ -75,11 +90,21 @@ AADR=/path/to/v66.p1_HO.aadr.patch.PUB
 | `dates` | `Czechia_EBA_CordedWare` (48 inds) / `French` (91 inds) | **1.18 s** / **0.90 s** | **1.62 s** / **1.36 s** | `13.7 ± 1.2 gen` (~385 yr) / `155 ± 21 gen` (~4,343 yr) |
 | `admixture` | K=3 FP32 SQUAREM (347 inds × 584K SNPs, 80 outer iters) | **22.8 s** (~60 ms/EM pass) | **23.3 s** | Clean Yoruba/Han/Sardinian/French separation |
 | `gwas` | Linear FWL-OLS (413,645 SNPs, 3 PCA covs) | **104.7 ms** (`+529 ms` PCA covs) | **1.06 s** | Injected causal `chr1:43045757` Rank #1 (`P = 1.05e-57`) |
+| `epistasis` | `112.5M` pairwise SNP×SNP regressions (`15,000` SNPs, `N=308`, 3 PCs) | **197.0 ms** (`571.1M pairs/sec`) | **1.38 s** | Injected pure `G_A*G_B` (0 main effects) Rank #1 (`t=29.9`, `P=8e-197`) |
 | `fst` / `pbs` | 15 all-pairs FST / 23,155 sliding PBS windows | **556 ms** / **362 ms** | **1.10 s** / **0.79 s** | Hudson & WC84 match; PBS hits `GPHN` & `SH2B3` |
 | `roh` / `ibd` | 177 inds ROH HMM / 378 pairs 3-state IBD HMM | **1.05 s** / **1.46 s** (`260 pairs/s`) | **1.49 s** / **1.86 s** | `.HO`/`.DG` duplicates match to `0.01 cM` & `3,535.66 cM` |
+| `paint` | Local-ancestry diploid HMM (`48` Corded Ware × 584K SNPs, 3-way) | **3.60 s** (3 EM iters × 22 chroms) | **4.04 s** | `54.4%` Yamnaya (`6.40 cM` → `~15.6 gen` vs DATES `13.7 gen`) |
+| `prs-time` | 10,000-yr blind selection scan (`13,141` West Eurasians × 576K SNPs) | **2.14 s** | **5.2 s** | Blind top sweeps: `FADS1`, `HLA/MHC`, `SLC45A2`, `TLR1`, `LCT`, `TYR` |
+| `convert` | `TGENO ↔ PLINK ↔ GENO ↔ VCF` + `--merge-raw` (23andMe/Ancestry) | CPU streaming | **0.45–1.0 s** (269 inds × 584K) | Exact bit-for-bit `f2` round-trip (`0.000000` diff) |
 
 ## Database-Wide Ancient Kinship (`ancient-kin`) on AADR v66
 
 Scanning all **14,410 unique ancient skeletons** ($\ge 50\text{K}$ HO SNPs) across **16.37 million** contemporaneous pairs ($\pm 500$ years, $\ge 30\text{K}$ overlapping autosomal SNPs = **9.56 trillion** genotype comparisons) takes **9.0 s warm** (**2.6 s** full-genome GPU bitplane `__popc` scan at **3.62 trillion pair-SNPs/s** + **0.5 s** ancestry-matched peer $P_0$ calibration + **0.07 s** GPU 5 cM weighted block-jackknife).
 
 ![AADR v66 Ancient Cross-Site Kinship Network](results/aadr_v66_ancient_kin_map.png)
+
+## 10,000-Year Genome-Wide Human Natural Selection (`prs-time`) on AADR v66
+
+Scanning **13,141 radiocarbon-dated West Eurasians** across **575,889 autosomal SNPs** in **2.14 s GPU time** (`5.2 s` total) rediscovers the classic Holocene human selection sweeps (`FADS1`, `HLA/MHC`, `SLC45A2`, `SLC22A4/IRF1`, `TLR1/6/10`, `LCT/MCM6`, `TYR`) from scratch and charts their 1,000-year allele-frequency trajectories from 8,000 BCE to the present.
+
+![10,000-Year Human Natural Selection Trajectories](results/aadr_v66_selection_trajectories.png)

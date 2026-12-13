@@ -100,4 +100,44 @@ void run_ibd_hmm_gpu(const DatasetIndex& ds,
                      double min_cm = 8.0,
                      double err_rate = 0.005);
 
+// 5) Chromosome-by-Chromosome Local Ancestry Painting (GPU FP32 Exact Diploid/Haploid HMM!)
+// Paints every autosome (chr1..chr22) against K reference populations (2 <= K <= 6) using exact
+// O(K^2) symmetric Forward-Backward in FP32 with continuous-time recombination transitions!
+inline constexpr int kMaxPaintK = 6;
+
+struct PaintTract {
+    int ind_idx = 0;
+    int chrom = 0;
+    int64_t pos_start = 0;
+    int64_t pos_end = 0;
+    double cm_start = 0.0;
+    double cm_end = 0.0;
+    double len_cm = 0.0;
+    int n_snps = 0;
+    int anc1 = 0;         // dominant haplotype 1 ancestry (0..K-1)
+    int anc2 = 0;         // dominant haplotype 2 ancestry (0..K-1; == anc1 for hom/haploid)
+    double mean_post = 0.0;
+};
+
+struct PaintIndSummary {
+    int ind_idx = 0;
+    std::string id, pop;
+    int ploidy = 2;
+    std::vector<double> global_prop;       // [K] genome-wide painted ancestry fraction
+    std::vector<double> mean_tract_cm;     // [K] mean homozygous/dominant tract length (cM)
+    std::vector<double> est_age_gen;       // [K] ~100 / mean_tract_cm (rough tract-age estimate)
+    std::vector<int> n_tracts;             // [K]
+};
+
+void run_paint_hmm_gpu(const DatasetIndex& ds,
+                       const PackedCohort& cohort,
+                       int target_pop_idx,
+                       const std::vector<int>& source_pop_indices, // K populations (2..6)
+                       const std::vector<std::string>& ind_ids,
+                       std::vector<PaintIndSummary>& out_summary,
+                       std::vector<PaintTract>& out_tracts,
+                       double gens = 40.0,
+                       int em_iters = 2,
+                       double min_tract_cm = 0.5);
+
 } // namespace steppe
